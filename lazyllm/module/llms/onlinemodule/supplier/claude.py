@@ -74,7 +74,36 @@ class ClaudeChat(OnlineChatModuleBase):
         data.setdefault('max_tokens', self._DEFAULT_MAX_TOKENS)
         if data.get('tools'):
             data['tools'] = self._convert_tools(data['tools'])
+        if data.get('messages'):
+            data['messages'] = self._messages_with_tool_blocks(data['messages'])
         return data
+
+    @staticmethod
+    def _messages_with_tool_blocks(messages: List[Dict]) -> List[Dict]:
+        result = []
+        previous_role = ''
+        for msg in messages:
+            role = msg['role']
+            content = msg.get('content') or ''
+            if role == 'tool':
+                block = {'type': 'tool_result', 'tool_use_id': msg['tool_call_id'], 'content': content}
+                if previous_role == 'tool':
+                    result[-1]['content'].append(block)
+                else:
+                    result.append({'role': 'user', 'content': [block]})
+            elif role == 'assistant' and msg.get('tool_calls'):
+                blocks = list(content) if isinstance(content, list) else (
+                    [{'type': 'text', 'text': content}] if content else [])
+                for call in msg['tool_calls']:
+                    fn = call['function']
+                    arguments = fn.get('arguments') or {}
+                    blocks.append({'type': 'tool_use', 'id': call['id'], 'name': fn['name'],
+                                   'input': json.loads(arguments) if isinstance(arguments, str) else arguments})
+                result.append({'role': role, 'content': blocks})
+            else:
+                result.append(msg)
+            previous_role = role
+        return result
 
     def _convert_msg_format(self, msg: Dict[str, Any]):
         msg_type = msg.get('type', '')
@@ -98,19 +127,16 @@ class ClaudeChat(OnlineChatModuleBase):
             if delta_obj.get('type') == 'text_delta':
                 return {'choices': [{'delta': {'role': 'assistant', 'content': delta_obj.get('text', '')}}]}
             if delta_obj.get('type') == 'input_json_delta':
-                # Partial tool input — carry as tool_calls delta with index
-                partial = delta_obj.get('partial_json', '')
-                return {'choices': [{'index': msg.get('index', 0),
-                                     'delta': {'tool_calls': [{'function': {'arguments': partial}}]}}]}
+                # Messages has one assistant choice. The stream index identifies a content block.
+                call = {'index': msg.get('index', 0), 'function': {'arguments': delta_obj.get('partial_json', '')}}
+                return {'choices': [{'delta': {'tool_calls': [call]}}]}
         if msg_type == 'content_block_start':
             block = msg.get('content_block', {})
             if block.get('type') == 'tool_use':
                 # Emit the tool call header (id + name) as the first delta
-                return {'choices': [{'index': msg.get('index', 0),
-                                     'delta': {'role': 'assistant', 'content': '',
-                                               'tool_calls': [{'index': msg.get('index', 0),
-                                                               'id': block['id'], 'type': 'function',
-                                                               'function': {'name': block['name'], 'arguments': ''}}]}}]}
+                call = {'index': msg.get('index', 0), 'id': block['id'], 'type': 'function',
+                        'function': {'name': block['name'], 'arguments': ''}}
+                return {'choices': [{'delta': {'role': 'assistant', 'content': '', 'tool_calls': [call]}}]}
         if msg_type == 'message_start':
             usage = msg.get('message', {}).get('usage', {})
             return {'choices': [{'delta': {'role': 'assistant', 'content': ''}}],

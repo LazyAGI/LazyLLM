@@ -885,3 +885,42 @@ def test_record_usage_preserves_known_provider_frames_across_unknown_call():
     assert recorded['prompt_tokens'] == -1
     assert recorded['completion_tokens'] == -1
     assert recorded['provider_usages'] == [first_provider_usage, third_provider_usage]
+
+
+def test_claude_stream_keeps_multiple_tool_blocks_in_one_assistant_choice():
+    module = _module(ClaudeChat)
+    frames = [{'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'text_delta', 'text': 'Looking.'}}]
+    for index, name in [(1, 'first'), (2, 'second')]:
+        frames.append({'type': 'content_block_start', 'index': index, 'content_block': {
+            'type': 'tool_use', 'id': f'tool-{index}', 'name': name}})
+        for fragment in ('{"position":', str(index) + '}'):
+            frames.append({'type': 'content_block_delta', 'index': index, 'delta': {
+                'type': 'input_json_delta', 'partial_json': fragment}})
+    frames.append({'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}})
+    merged = module._merge_stream_result([module._convert_msg_format(frame) for frame in frames])
+    message = module._extract_specified_key_fields(merged)
+    assert message['content'] == 'Looking.'
+    assert [(c['id'], c['function']['name'], json.loads(c['function']['arguments']))
+            for c in message['tool_calls']] == [('tool-1', 'first', {'position': 1}),
+                                                ('tool-2', 'second', {'position': 2})]
+
+
+def test_claude_replays_parallel_calls_and_results_as_native_content_blocks():
+    messages = [
+        {'role': 'user', 'content': 'Look at the examples.'},
+        {'role': 'assistant', 'content': 'Comparing.', 'tool_calls': [
+            {'id': 'tool-a', 'function': {'name': 'read', 'arguments': '{"offset": 0}'}},
+            {'id': 'tool-b', 'function': {'name': 'read', 'arguments': '{"offset": 10}'}},
+        ]},
+        {'role': 'tool', 'tool_call_id': 'tool-b', 'content': 'second'},
+        {'role': 'tool', 'tool_call_id': 'tool-a', 'content': 'first'},
+    ]
+    result = _module(ClaudeChat)._prepare_request_data({'messages': messages})['messages']
+    assert result == [messages[0], {'role': 'assistant', 'content': [
+        {'type': 'text', 'text': 'Comparing.'},
+        {'type': 'tool_use', 'id': 'tool-a', 'name': 'read', 'input': {'offset': 0}},
+        {'type': 'tool_use', 'id': 'tool-b', 'name': 'read', 'input': {'offset': 10}},
+    ]}, {'role': 'user', 'content': [
+        {'type': 'tool_result', 'tool_use_id': 'tool-b', 'content': 'second'},
+        {'type': 'tool_result', 'tool_use_id': 'tool-a', 'content': 'first'},
+    ]}]
