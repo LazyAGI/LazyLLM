@@ -112,6 +112,7 @@ class ClaudeChat(OnlineChatModuleBase):
         if data.get('tools'):
             data['tools'] = self._convert_tools(data['tools'])
         resets = []
+
         def restore(message, prefix):
             extension = message.get(_PROVIDER_ITEMS) or {}
             if extension.get('protocol') != 'anthropic':
@@ -168,68 +169,55 @@ class ClaudeChat(OnlineChatModuleBase):
         return converted
 
     @staticmethod
-    def _collect_native_content(events):
+    def _read_native_block(start, events):
+        block = deepcopy(start['content_block'])
+        fields = {'text_delta': ('text', 'text'), 'thinking_delta': ('thinking', 'thinking'),
+                  'signature_delta': ('thinking', 'signature'), 'input_json_delta': ('tool_use', 'partial_json')}
+        partial_json = []
+        for event in events:
+            if event.get('index') != start['index']:
+                return None
+            if event.get('type') == 'content_block_stop':
+                if partial_json:
+                    try:
+                        block['input'] = json.loads(''.join(partial_json))
+                    except ValueError:
+                        return None
+                return block
+            if event.get('type') != 'content_block_delta':
+                return None
+            delta = event.get('delta', {})
+            block_type, field = fields.get(delta.get('type'), (None, None))
+            value = delta.get(field)
+            if block_type is None or block.get('type') != block_type or not isinstance(value, str):
+                return None
+            if field == 'partial_json':
+                partial_json.append(value)
+            else:
+                block[field] = block.get(field, '') + value
+        return None
+
+    @classmethod
+    def _collect_native_content(cls, events):
         if len(events) == 1 and events[0].get('type') == 'message':
             event = events[0]
             return deepcopy(event.get('content', [])) if event.get('stop_reason') else None
-        blocks, partial_inputs = {}, {}
-        started, finished, complete, active = False, False, False, None
-        for event in events:
-            if complete:
-                return None
-            kind, index = event.get('type'), event.get('index')
-            if kind == 'message_start':
-                if started:
-                    return None
-                started = True
-            elif not started:
-                return None
-            elif kind == 'content_block_start':
-                if finished or active is not None or index != len(blocks):
-                    return None
-                blocks[index] = deepcopy(event['content_block'])
-                active = index
-            elif kind == 'content_block_delta':
-                if active is None or index != active:
-                    return None
-                delta = event.get('delta', {})
-                delta_type = delta.get('type')
-                block_type, field = {
-                    'text_delta': ('text', 'text'), 'thinking_delta': ('thinking', 'thinking'),
-                    'signature_delta': ('thinking', 'signature'),
-                    'input_json_delta': ('tool_use', 'partial_json'),
-                }.get(delta_type, (None, None))
-                if block_type is None or blocks[index].get('type') != block_type:
-                    return None
-                value = delta.get(field)
-                if not isinstance(value, str):
-                    return None
-                if delta_type == 'input_json_delta':
-                    partial_inputs[index] = partial_inputs.get(index, '') + value
-                else:
-                    blocks[index][field] = blocks[index].get(field, '') + value
-            elif kind == 'content_block_stop':
-                if active is None or index != active:
-                    return None
-                active = None
-            elif kind == 'message_delta':
-                if active is not None:
-                    return None
+        if not events or events[0].get('type') != 'message_start' or events[-1].get('type') != 'message_stop':
+            return None
+        body = iter(events[1:-1])
+        blocks, finished = [], False
+        for event in body:
+            kind = event.get('type')
+            if kind == 'message_delta':
                 finished = finished or bool(event.get('delta', {}).get('stop_reason'))
-            elif kind == 'message_stop':
-                if not finished or active is not None:
+            elif kind == 'content_block_start' and not finished and event.get('index') == len(blocks):
+                block = cls._read_native_block(event, body)
+                if block is None:
                     return None
-                complete = True
+                blocks.append(block)
             else:
                 return None
-        if not complete:
-            return None
-        try:
-            for index, value in partial_inputs.items():
-                blocks[index]['input'] = json.loads(value)
-        except (ValueError, TypeError):
-            return None
-        return list(blocks.values())
+        return blocks if finished else None
 
     def _merge_stream_result(self, src, force_join=False):
         events = [frame['_claude_native_event'] for frame in src

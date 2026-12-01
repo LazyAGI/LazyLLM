@@ -928,9 +928,9 @@ def test_claude_replays_parallel_calls_and_results_as_native_content_blocks():
 
 def test_claude_local_image_reaches_messages_api_as_native_image(tmp_path):
     import base64
-    from PIL import Image
     path = tmp_path / 'diagram.png'
-    Image.new('RGB', (4, 4), 'blue').save(path)
+    path.write_bytes(base64.b64decode(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC'))
     module = _module(ClaudeChat)
     content = module._format_input_with_files('Describe the diagram.', [str(path)])
     data = module._prepare_request_data({'messages': [{'role': 'user', 'content': content}]})
@@ -1104,7 +1104,9 @@ def test_claude_native_capture_through_http_sse(monkeypatch):
     assert result['_lazyllm_provider_items']['output_tokens'] == 8
 
 
-@pytest.mark.parametrize('change', [None, 'question', 'answer', 'arguments', 'model', 'endpoint', 'policy', 'tools', 'system', 'native'])
+@pytest.mark.parametrize('change', [
+    None, 'question', 'answer', 'arguments', 'model', 'endpoint', 'policy', 'tools', 'system', 'native',
+])
 def test_claude_replays_signed_blocks_only_with_matching_request_prefix(monkeypatch, change):
     from copy import deepcopy
     from lazyllm.components import FunctionCallFormatter
@@ -1112,6 +1114,7 @@ def test_claude_replays_signed_blocks_only_with_matching_request_prefix(monkeypa
               {'type': 'text', 'text': 'Reading'},
               {'type': 'tool_use', 'id': 'a', 'name': 'read', 'input': {'path': 'a'}}]
     sent = []
+
     def post(url, **kwargs):
         sent.append(deepcopy(kwargs['json']))
         return _Response(body=json.dumps({'type': 'message', 'content': blocks, 'stop_reason': 'tool_use',
