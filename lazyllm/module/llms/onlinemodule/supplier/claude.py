@@ -1,7 +1,10 @@
 import json
+import hashlib
+from copy import deepcopy
 from typing import Any, Dict, List, Optional, Union
 from urllib.parse import urljoin
 from ..base import OnlineChatModuleBase, ModelFailureCode
+from ..base.protocol_ir import _PROVIDER_ITEMS
 
 
 class ClaudeChat(OnlineChatModuleBase):
@@ -69,14 +72,178 @@ class ClaudeChat(OnlineChatModuleBase):
     def _output_token_key(self, data):
         return 'max_tokens'
 
+    def _format_vl_chat_image_url(self, image_url, mime):
+        source = ({'type': 'url', 'url': image_url} if image_url.startswith(('http://', 'https://')) else
+                  {'type': 'base64', 'media_type': mime, 'data': image_url})
+        return [{'type': 'image', 'source': source}]
+
+    @staticmethod
+    def _digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+    @classmethod
+    def _visible_digest(cls, message):
+        calls = []
+        for call in message.get('tool_calls', []):
+            fn = call['function']
+            arguments = fn.get('arguments') or {}
+            calls.append({'id': call['id'], 'name': fn['name'],
+                          'arguments': json.loads(arguments) if isinstance(arguments, str) else arguments})
+        return cls._digest({'role': message.get('role'), 'content': message.get('content') or '', 'calls': calls})
+
+    @classmethod
+    def _prefix_digest(cls, request, messages, context):
+        return cls._digest({'request': {**request, 'messages': messages}, 'context': context})
+
+    def _finalize_response_message(self, message, request, context):
+        extension = message.get(_PROVIDER_ITEMS)
+        if extension and extension.get('protocol') == 'anthropic':
+            extension['prefix_digest'] = self._prefix_digest(request, request.get('messages', []), context)
+            extension['visible_digest'] = self._visible_digest(message)
+            extension['native_digest'] = self._digest(extension['content'])
+        return message
+
     def _prepare_request_data(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        return self._prepare_request_data_with_context(data, None)
+
+    def _prepare_request_data_with_context(self, data, context):
         data = dict(data)
         data.setdefault('max_tokens', self._DEFAULT_MAX_TOKENS)
         if data.get('tools'):
             data['tools'] = self._convert_tools(data['tools'])
+        resets = []
+
+        def restore(message, prefix):
+            extension = message.get(_PROVIDER_ITEMS) or {}
+            if extension.get('protocol') != 'anthropic':
+                return None
+            if (extension.get('prefix_digest') == self._prefix_digest(data, prefix, context)
+                    and extension.get('visible_digest') == self._visible_digest(message)
+                    and extension.get('native_digest') == self._digest(extension.get('content'))):
+                return deepcopy(extension['content'])
+            resets.append(True)
+            return None
+        if data.get('messages'):
+            data['messages'] = self._messages_with_tool_blocks(data['messages'], restore)
+        if resets:
+            import lazyllm
+            lazyllm.LOG.info(f'Claude reasoning continuity reset for {len(resets)} changed message prefixes')
         return data
 
+    @staticmethod
+    def _messages_with_tool_blocks(messages: List[Dict], restore=None) -> List[Dict]:
+        result = []
+        previous_role = ''
+        for msg in messages:
+            role = msg['role']
+            content = msg.get('content') or ''
+            native = restore(msg, result) if restore is not None and role == 'assistant' else None
+            if native is not None:
+                result.append({'role': role, 'content': native})
+            elif role == 'tool':
+                block = {'type': 'tool_result', 'tool_use_id': msg['tool_call_id'], 'content': content}
+                if previous_role == 'tool':
+                    result[-1]['content'].append(block)
+                else:
+                    result.append({'role': 'user', 'content': [block]})
+            elif role == 'assistant' and msg.get('tool_calls'):
+                blocks = list(content) if isinstance(content, list) else (
+                    [{'type': 'text', 'text': content}] if content else [])
+                for call in msg['tool_calls']:
+                    fn = call['function']
+                    arguments = fn.get('arguments') or {}
+                    blocks.append({'type': 'tool_use', 'id': call['id'], 'name': fn['name'],
+                                   'input': json.loads(arguments) if isinstance(arguments, str) else arguments})
+                result.append({'role': role, 'content': blocks})
+            else:
+                result.append({k: v for k, v in msg.items() if k != _PROVIDER_ITEMS})
+            previous_role = role
+        return result
+
     def _convert_msg_format(self, msg: Dict[str, Any]):
+        converted = self._convert_visible_message(msg)
+        if msg.get('type') in {'message', 'message_start', 'message_delta', 'message_stop',
+                               'content_block_start', 'content_block_delta', 'content_block_stop'}:
+            converted = converted or {'choices': [{'delta': {'role': 'assistant', 'content': ''}}]}
+            converted['_claude_native_event'] = deepcopy(msg)
+        return converted
+
+    @staticmethod
+    def _read_native_block(start, events):
+        block = deepcopy(start['content_block'])
+        fields = {'text_delta': ('text', 'text'), 'thinking_delta': ('thinking', 'thinking'),
+                  'signature_delta': ('thinking', 'signature'), 'input_json_delta': ('tool_use', 'partial_json')}
+        partial_json = []
+        for event in events:
+            if event.get('index') != start['index']:
+                return None
+            if event.get('type') == 'content_block_stop':
+                if partial_json:
+                    try:
+                        block['input'] = json.loads(''.join(partial_json))
+                    except ValueError:
+                        return None
+                return block
+            if event.get('type') != 'content_block_delta':
+                return None
+            delta = event.get('delta', {})
+            block_type, field = fields.get(delta.get('type'), (None, None))
+            value = delta.get(field)
+            if block_type is None or block.get('type') != block_type or not isinstance(value, str):
+                return None
+            if field == 'partial_json':
+                partial_json.append(value)
+            else:
+                block[field] = block.get(field, '') + value
+        return None
+
+    @classmethod
+    def _collect_native_content(cls, events):
+        if len(events) == 1 and events[0].get('type') == 'message':
+            event = events[0]
+            return deepcopy(event.get('content', [])) if event.get('stop_reason') else None
+        if not events or events[0].get('type') != 'message_start' or events[-1].get('type') != 'message_stop':
+            return None
+        body = iter(events[1:-1])
+        blocks, finished = [], False
+        for event in body:
+            kind = event.get('type')
+            if kind == 'message_delta':
+                finished = finished or bool(event.get('delta', {}).get('stop_reason'))
+            elif kind == 'content_block_start' and not finished and event.get('index') == len(blocks):
+                block = cls._read_native_block(event, body)
+                if block is None:
+                    return None
+                blocks.append(block)
+            else:
+                return None
+        return blocks if finished else None
+
+    def _merge_stream_result(self, src, force_join=False):
+        events = [frame['_claude_native_event'] for frame in src
+                  if isinstance(frame, dict) and '_claude_native_event' in frame]
+        if not events:
+            return super()._merge_stream_result(src, force_join)
+        frames = [{key: deepcopy(value) for key, value in frame.items() if key != '_claude_native_event'}
+                  for frame in src]
+        merged = super()._merge_stream_result(frames, force_join)
+        blocks = self._collect_native_content(events)
+        if blocks is not None and any(block.get('type') in {'thinking', 'redacted_thinking'} for block in blocks):
+            if any((block.get('type') == 'thinking' and not block.get('signature'))
+                   or (block.get('type') == 'redacted_thinking' and not block.get('data')) for block in blocks):
+                return merged
+            # Reconstruct once, after complete blocks, rather than merging signature fragments
+            # with the generic delta merger (which can collapse identical string fragments).
+            native = self._convert_visible_message({'type': 'message', 'content': blocks})
+            message = native['choices'][0]['message']
+            message[_PROVIDER_ITEMS] = {'protocol': 'anthropic', 'content': blocks,
+                                        'output_tokens': self._extract_usage(frames).get('completion_tokens', -1)}
+            choice = merged['choices'][0]
+            choice.pop('delta', None)
+            choice['message'] = message
+        return merged
+
+    def _convert_visible_message(self, msg: Dict[str, Any]):
         msg_type = msg.get('type', '')
         if msg_type == 'message':  # non-stream response
             text = ''.join(b.get('text', '') for b in msg.get('content', []) if b.get('type') == 'text')
@@ -95,22 +262,21 @@ class ClaudeChat(OnlineChatModuleBase):
                               'completion_tokens': usage.get('output_tokens', -1)}}
         if msg_type == 'content_block_delta':
             delta_obj = msg.get('delta', {})
+            if delta_obj.get('type') == 'thinking_delta':
+                return {'choices': [{'delta': {'reasoning_content': delta_obj.get('thinking', '')}}]}
             if delta_obj.get('type') == 'text_delta':
                 return {'choices': [{'delta': {'role': 'assistant', 'content': delta_obj.get('text', '')}}]}
             if delta_obj.get('type') == 'input_json_delta':
-                # Partial tool input — carry as tool_calls delta with index
-                partial = delta_obj.get('partial_json', '')
-                return {'choices': [{'index': msg.get('index', 0),
-                                     'delta': {'tool_calls': [{'function': {'arguments': partial}}]}}]}
+                # Messages has one assistant choice. The stream index identifies a content block.
+                call = {'index': msg.get('index', 0), 'function': {'arguments': delta_obj.get('partial_json', '')}}
+                return {'choices': [{'delta': {'tool_calls': [call]}}]}
         if msg_type == 'content_block_start':
             block = msg.get('content_block', {})
             if block.get('type') == 'tool_use':
                 # Emit the tool call header (id + name) as the first delta
-                return {'choices': [{'index': msg.get('index', 0),
-                                     'delta': {'role': 'assistant', 'content': '',
-                                               'tool_calls': [{'index': msg.get('index', 0),
-                                                               'id': block['id'], 'type': 'function',
-                                                               'function': {'name': block['name'], 'arguments': ''}}]}}]}
+                call = {'index': msg.get('index', 0), 'id': block['id'], 'type': 'function',
+                        'function': {'name': block['name'], 'arguments': ''}}
+                return {'choices': [{'delta': {'role': 'assistant', 'content': '', 'tool_calls': [call]}}]}
         if msg_type == 'message_start':
             usage = msg.get('message', {}).get('usage', {})
             return {'choices': [{'delta': {'role': 'assistant', 'content': ''}}],

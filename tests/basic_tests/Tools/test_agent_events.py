@@ -1057,3 +1057,19 @@ def test_invalid_request_preparation_never_calls_model():
         with pytest.raises(FlowException, match='before_model_request|preparation failed'):
             fc('start')
         assert llm.inputs == []
+
+
+def test_persistent_model_context_keeps_prior_notices_in_tool_history():
+    calls = [{'role': 'assistant', 'content': '', 'tool_calls': [
+        {'function': {'name': 'get_status', 'arguments': '{}'}}]} for _ in range(2)]
+    llm = _BudgetRecordingLLM([*calls, {'role': 'assistant', 'content': 'Done.'}])
+    notices = iter(['budget 1', 'budget 2', 'budget 3'])
+    fc = FunctionCall(llm, _tool_manager=ToolManager([get_status]),
+                      model_context_provider=lambda: next(notices), persist_model_context=True)
+    first = fc('start')
+    second = fc(first)
+    assert fc(second) == 'Done.'
+    assert any(m.get('content') == 'budget 1' for m in llm.budget_histories[1])
+    assert [m['content'] for m in llm.budget_histories[2] if str(m.get('content', '')).startswith('budget')] == [
+        'budget 1', 'budget 2']
+    assert llm.inputs[-1]['input'][-1]['content'] == 'budget 3'
