@@ -102,6 +102,12 @@ class LazyLLMOnlineChatModuleBase(_ControlledModelCall, LazyLLMOnlineBase, LLMBa
     def _prepare_request_data(self, data: Dict[str, Any]) -> Dict[str, Any]:
         return data
 
+    def _prepare_request_data_with_context(self, data, context):
+        return self._prepare_request_data(data)
+
+    def _finalize_response_message(self, message, request, context):
+        return message
+
     def _prepare_request_headers(self, runtime_url: str) -> Dict[str, str]:
         return dict(self._header)
 
@@ -307,7 +313,7 @@ class LazyLLMOnlineChatModuleBase(_ControlledModelCall, LazyLLMOnlineBase, LLMBa
     def _prepare_request(self, __input: Union[Dict, str] = None, *, llm_chat_history: List[List[str]] = None,
                          tools: List[Dict[str, Any]] = None, stream_output: bool = None, stream: bool = None,
                          lazyllm_files=None, url: str = None, model: str = None, max_retries: int = 5,
-                         output_limit=None, **kw):
+                         output_limit=None, _continuation_context=None, **kw):
         request_timeout = self._request_timeout(kw, default_timeout=self._timeout)
         stream_output = stream_output if stream_output is not None else stream
         stream_output = stream_output if stream_output is not None else self._stream
@@ -337,7 +343,8 @@ class LazyLLMOnlineChatModuleBase(_ControlledModelCall, LazyLLMOnlineBase, LLMBa
         data.pop('timeout', None)
         self._bound_output_tokens(data, output_limit, kw)
         semantic = RequestIR.from_payload(data)
-        data = self._prepare_request_data(data)
+        data = self._prepare_request_data_with_context(
+            data, {'url': runtime_url, 'policy': _continuation_context})
         if isinstance(data.get('messages'), list):
             data['messages'] = [{k: v for k, v in message.items() if k != _PROVIDER_ITEMS}
                                 for message in data['messages']]
@@ -363,8 +370,9 @@ class LazyLLMOnlineChatModuleBase(_ControlledModelCall, LazyLLMOnlineBase, LLMBa
         if message.get('usage'):
             state.usage = self._extract_usage([message])
 
-    def forward(self, __input=None, *, call_control=None, **kwargs):
-        data, url, stream, timeout, max_attempts, vision, semantic = self._prepare_request(__input, **kwargs)
+    def forward(self, __input=None, *, call_control=None, _continuation_context=None, **kwargs):
+        data, url, stream, timeout, max_attempts, vision, semantic = self._prepare_request(
+            __input, _continuation_context=_continuation_context, **kwargs)
         if call_control is not None:
             if call_control.request_check is not None:
                 call_control.validate_request(ModelRequest(json.dumps(data, ensure_ascii=False),
@@ -385,6 +393,8 @@ class LazyLLMOnlineChatModuleBase(_ControlledModelCall, LazyLLMOnlineBase, LLMBa
         usage = self._extract_usage(msg_json)
         self._record_usage(usage)
         extractor = self._extract_specified_key_fields(self._merge_stream_result(msg_json))
+        extractor = self._finalize_response_message(
+            extractor, data, {'url': url, 'policy': _continuation_context})
         visible = {k: v for k, v in extractor.items() if k != _PROVIDER_ITEMS}
         if isinstance(self._formatter, EmptyFormatter):
             visible['content'] = MessageIR.from_chat(visible).text

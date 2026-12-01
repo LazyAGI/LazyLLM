@@ -91,6 +91,7 @@ class FunctionCall(ModuleBase):
                  history_compactor: Optional[Callable[..., Any]] = None,
                  runtime_observer: Optional[Callable[..., Any]] = None,
                  model_context_provider: Optional[Callable[[], Optional[str]]] = None,
+                 persist_model_context: bool = False,
                  before_model_request: Optional[Callable[[], None]] = None):
         super().__init__(return_trace=return_trace)
         if _tool_manager is None:
@@ -110,6 +111,7 @@ class FunctionCall(ModuleBase):
         self._round_limit = round_limit
         self._runtime_observer = runtime_observer
         self._model_context_provider = model_context_provider
+        self._persist_model_context = persist_model_context
         self._before_model_request = before_model_request
         prompt = _prompt or FC_PROMPT
         self._system_prompt = prompt
@@ -286,6 +288,8 @@ class FunctionCall(ModuleBase):
         remaining_rounds: Optional[int],
     ) -> Dict[str, Any]:
         current_round_messages = self._build_current_tool_messages(workspace, budget_notice)
+        if self._persist_model_context:
+            current_round_messages.extend(self._consume_model_context())
         workspace['history'].append(MessageIR.from_chat(input).to_chat())
         prior_history = workspace['history'][:]
         workspace['history'].extend(current_round_messages)
@@ -296,7 +300,8 @@ class FunctionCall(ModuleBase):
             workspace=workspace,
             remaining_rounds=remaining_rounds,
         )
-        compacted_current.extend(self._consume_model_context())
+        if not self._persist_model_context:
+            compacted_current.extend(self._consume_model_context())
         if compacted_prior:
             locals['chat_history'][self._llm._module_id] = compacted_prior
         else:
@@ -349,6 +354,8 @@ class FunctionCall(ModuleBase):
             remaining_rounds=remaining_rounds,
         )
         notices = self._consume_model_context()
+        if self._persist_model_context:
+            workspace['history'].extend(notices)
         if compacted_prior:
             locals['chat_history'][self._llm._module_id] = compacted_prior
         else:

@@ -92,7 +92,8 @@ class ReactAgent(LazyLLMAgentBase):
                  skill_search: Optional[Callable] = None,
                  skill_tool_mode: str = 'full',
                  before_model_request: Optional[Callable[[], None]] = None,
-                 final_summary_call: Optional[Callable[[str], Any]] = None):
+                 final_summary_call: Optional[Callable[[str], Any]] = None,
+                 persist_model_context: bool = False):
         super().__init__(llm=llm, tools=tools, max_retries=max_retries, return_trace=return_trace,
                          stream=stream, return_last_tool_calls=return_last_tool_calls, skills=skills,
                          desc=desc, workspace=workspace, sandbox=sandbox, fs=fs, skills_dir=skills_dir,
@@ -112,6 +113,7 @@ class ReactAgent(LazyLLMAgentBase):
         self._history_compactor = history_compactor
         self._runtime_observer = runtime_observer
         self._model_context_provider = model_context_provider
+        self._persist_model_context = persist_model_context
         self._before_model_request = before_model_request
         self._extra_stop_condition = extra_stop_condition
         self._on_max_retries = on_max_retries
@@ -165,6 +167,7 @@ class ReactAgent(LazyLLMAgentBase):
                           round_limit=self._max_retries + 1,
                           runtime_observer=self._runtime_observer,
                           model_context_provider=self._model_context_provider,
+                          persist_model_context=self._persist_model_context,
                           before_model_request=getattr(self, '_before_model_request', None))
         agent = loop(
             fc,

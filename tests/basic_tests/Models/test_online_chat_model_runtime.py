@@ -924,3 +924,220 @@ def test_claude_replays_parallel_calls_and_results_as_native_content_blocks():
         {'type': 'tool_result', 'tool_use_id': 'tool-b', 'content': 'second'},
         {'type': 'tool_result', 'tool_use_id': 'tool-a', 'content': 'first'},
     ]}]
+
+
+def test_claude_local_image_reaches_messages_api_as_native_image(tmp_path):
+    import base64
+    from PIL import Image
+    path = tmp_path / 'diagram.png'
+    Image.new('RGB', (4, 4), 'blue').save(path)
+    module = _module(ClaudeChat)
+    content = module._format_input_with_files('Describe the diagram.', [str(path)])
+    data = module._prepare_request_data({'messages': [{'role': 'user', 'content': content}]})
+    assert data['messages'][0]['content'][0] == {'type': 'text', 'text': 'Describe the diagram.'}
+    image = data['messages'][0]['content'][1]
+    assert image['type'] == 'image'
+    assert image['source']['type'] == 'base64'
+    assert image['source']['media_type'] == 'image/png'
+    assert base64.b64decode(image['source']['data']) == path.read_bytes()
+
+
+def test_claude_remote_image_keeps_url_as_native_source():
+    module = _module(ClaudeChat)
+    content = module._format_input_with_files('Describe.', ['https://example.test/diagram.png'])
+    assert content[1] == {'type': 'image', 'source': {
+        'type': 'url', 'url': 'https://example.test/diagram.png'}}
+
+
+@pytest.mark.parametrize('streaming', [False, True])
+def test_claude_retains_native_thinking_and_block_order(streaming):
+    from lazyllm.module.llms.onlinemodule.base.protocol_ir import _PROVIDER_ITEMS
+    module = _module(ClaudeChat)
+    blocks = [
+        {'type': 'thinking', 'thinking': '', 'signature': 'signed-fragmentfragment'},
+        {'type': 'redacted_thinking', 'data': 'opaque'},
+        {'type': 'text', 'text': 'Checking.'},
+        {'type': 'tool_use', 'id': 'a', 'name': 'read', 'input': {'offset': 2}},
+    ]
+    if streaming:
+        events = [{'type': 'message_start', 'message': {'usage': {}}}]
+        for index, block in enumerate(blocks):
+            start = dict(block)
+            if block['type'] == 'thinking':
+                start['signature'] = ''
+            elif block['type'] == 'tool_use':
+                start['input'] = {}
+            events.append({'type': 'content_block_start', 'index': index, 'content_block': start})
+            if block['type'] == 'thinking':
+                for fragment in ['signed-', 'fragment', 'fragment']:
+                    events.append({'type': 'content_block_delta', 'index': index,
+                                   'delta': {'type': 'signature_delta', 'signature': fragment}})
+            elif block['type'] == 'tool_use':
+                for fragment in ['{"offset":', '2}']:
+                    events.append({'type': 'content_block_delta', 'index': index,
+                                   'delta': {'type': 'input_json_delta', 'partial_json': fragment}})
+            events.append({'type': 'content_block_stop', 'index': index})
+        events += [{'type': 'message_delta', 'delta': {'stop_reason': 'tool_use'}}, {'type': 'message_stop'}]
+    else:
+        events = [{'type': 'message', 'content': blocks, 'stop_reason': 'tool_use'}]
+    frames = [module._convert_msg_format(event) for event in events]
+    frames = [frame for frame in frames if frame]
+    message = module._extract_specified_key_fields(module._merge_stream_result(frames))
+    assert message[_PROVIDER_ITEMS]['protocol'] == 'anthropic'
+    assert message[_PROVIDER_ITEMS]['content'] == blocks
+    assert message['content'] == 'Checking.'
+    assert json.loads(message['tool_calls'][0]['function']['arguments']) == {'offset': 2}
+    assert 'signed-fragment' not in message['content']
+
+
+def test_claude_incomplete_native_stream_does_not_create_replay_snapshot():
+    from lazyllm.module.llms.onlinemodule.base.protocol_ir import _PROVIDER_ITEMS
+    module = _module(ClaudeChat)
+    frames = [module._convert_msg_format({'type': 'content_block_start', 'index': 0,
+              'content_block': {'type': 'thinking', 'thinking': '', 'signature': ''}})]
+    merged = module._merge_stream_result([frame for frame in frames if frame])
+    message = module._extract_specified_key_fields(merged)
+    assert _PROVIDER_ITEMS not in message
+
+
+@pytest.mark.parametrize('event', [
+    {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'unknown_delta', 'value': 'opaque'}},
+    {'type': 'content_block_start', 'index': 0, 'content_block': {'type': 'thinking'}},
+])
+def test_claude_does_not_snapshot_ambiguous_native_blocks(event):
+    from lazyllm.module.llms.onlinemodule.base.protocol_ir import _PROVIDER_ITEMS
+    module = _module(ClaudeChat)
+    events = [
+        {'type': 'content_block_start', 'index': 0,
+         'content_block': {'type': 'thinking', 'thinking': '', 'signature': 'signature'}},
+        event, {'type': 'content_block_stop', 'index': 0}, {'type': 'message_stop'},
+    ]
+    frames = [module._convert_msg_format(item) for item in events]
+    result = module._extract_specified_key_fields(module._merge_stream_result(frames))
+    assert _PROVIDER_ITEMS not in result
+
+
+def test_claude_unsigned_or_plain_response_has_no_private_snapshot():
+    from lazyllm.module.llms.onlinemodule.base.protocol_ir import _PROVIDER_ITEMS
+    module = _module(ClaudeChat)
+    for blocks in [[{'type': 'text', 'text': 'plain'}], [{'type': 'thinking', 'thinking': 'unfinished'}]]:
+        frame = module._convert_msg_format({'type': 'message', 'content': blocks, 'stop_reason': 'end_turn'})
+        result = module._extract_specified_key_fields(module._merge_stream_result([frame]))
+        assert _PROVIDER_ITEMS not in result
+        assert '_claude_native_event' in frame  # Merging must not mutate input frames.
+
+
+@pytest.mark.parametrize('formatter', ['function', 'text'])
+def test_claude_native_snapshot_stays_private_through_full_model_call(monkeypatch, formatter):
+    from lazyllm.components import FunctionCallFormatter
+    from lazyllm.module.llms.onlinemodule.base.protocol_ir import _PROVIDER_ITEMS
+    blocks = [{'type': 'thinking', 'thinking': 'private reasoning', 'signature': 'private-signature'},
+              {'type': 'text', 'text': 'Visible answer'}]
+    response = {'type': 'message', 'content': blocks, 'stop_reason': 'end_turn',
+                'usage': {'input_tokens': 10, 'output_tokens': 20}}
+    monkeypatch.setattr(requests, 'post', lambda *args, **kwargs: _Response(body=json.dumps(response)))
+    model = ClaudeChat(model='claude-sonnet-5-5', api_key='fixture', base_url='https://provider.test/v1/',
+                       stream=False)
+    if formatter == 'function':
+        model.formatter(FunctionCallFormatter())
+    result = model('Question')
+    if formatter == 'function':
+        assert result['content'] == 'Visible answer'
+        assert result[_PROVIDER_ITEMS]['content'] == blocks
+    else:
+        assert result == 'Visible answer'
+
+
+@pytest.mark.parametrize('change', ['after_stop', 'missing_index', 'wrong_delta', 'duplicate_start', 'empty_redacted'])
+def test_claude_rejects_invalid_native_event_sequences(change):
+    module = _module(ClaudeChat)
+    events = [
+        {'type': 'message_start', 'message': {}},
+        {'type': 'content_block_start', 'index': 0,
+         'content_block': {'type': 'thinking', 'thinking': '', 'signature': 's'}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'step'}},
+        {'type': 'content_block_stop', 'index': 0},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}}, {'type': 'message_stop'},
+    ]
+    if change == 'after_stop':
+        events.append({'type': 'message_stop'})
+    elif change == 'missing_index':
+        events[1]['index'] = 1
+    elif change == 'wrong_delta':
+        events[2]['delta'] = {'type': 'text_delta', 'text': 'wrong'}
+    elif change == 'duplicate_start':
+        events.insert(1, {'type': 'message_start', 'message': {}})
+    else:
+        events = [{'type': 'message', 'content': [{'type': 'redacted_thinking', 'data': ''}],
+                   'stop_reason': 'end_turn'}]
+    frames = [module._convert_msg_format(event) for event in events]
+    message = module._extract_specified_key_fields(module._merge_stream_result(frames))
+    assert '_lazyllm_provider_items' not in message
+
+
+def test_claude_native_capture_through_http_sse(monkeypatch):
+    from lazyllm.components import FunctionCallFormatter
+    events = [
+        {'type': 'message_start', 'message': {'usage': {'input_tokens': 12}}},
+        {'type': 'content_block_start', 'index': 0,
+         'content_block': {'type': 'thinking', 'thinking': '', 'signature': ''}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'private'}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'signature_delta', 'signature': 'signed'}},
+        {'type': 'content_block_stop', 'index': 0},
+        {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'text', 'text': ''}},
+        {'type': 'content_block_delta', 'index': 1, 'delta': {'type': 'text_delta', 'text': 'Answer'}},
+        {'type': 'content_block_stop', 'index': 1},
+        {'type': 'message_delta', 'delta': {'stop_reason': 'end_turn'}, 'usage': {'output_tokens': 8}},
+        {'type': 'message_stop'},
+    ]
+    frames = [('data: ' + json.dumps(event)).encode() for event in events]
+    monkeypatch.setattr(requests, 'post', lambda *args, **kwargs: _Response(frames=frames))
+    model = ClaudeChat(model='claude-sonnet-5-5', api_key='fixture', base_url='https://provider.test/v1/',
+                       stream=True).formatter(FunctionCallFormatter())
+    emitted = []
+    monkeypatch.setattr(model, '_stream_output', lambda content, *args, **kwargs: emitted.append(content))
+    result = model('Question')
+    assert result['content'] == 'Answer'
+    assert result['_lazyllm_provider_items']['content'][0] == {
+        'type': 'thinking', 'thinking': 'private', 'signature': 'signed'}
+    assert ''.join(emitted) == 'Answer'
+    assert result['_lazyllm_provider_items']['output_tokens'] == 8
+
+
+@pytest.mark.parametrize('change', [None, 'question', 'answer', 'arguments', 'model', 'endpoint', 'policy', 'tools', 'system', 'native'])
+def test_claude_replays_signed_blocks_only_with_matching_request_prefix(monkeypatch, change):
+    from copy import deepcopy
+    from lazyllm.components import FunctionCallFormatter
+    blocks = [{'type': 'thinking', 'thinking': 'private', 'signature': 'signed'},
+              {'type': 'text', 'text': 'Reading'},
+              {'type': 'tool_use', 'id': 'a', 'name': 'read', 'input': {'path': 'a'}}]
+    sent = []
+    def post(url, **kwargs):
+        sent.append(deepcopy(kwargs['json']))
+        return _Response(body=json.dumps({'type': 'message', 'content': blocks, 'stop_reason': 'tool_use',
+                                          'usage': {'input_tokens': 20, 'output_tokens': 30}}))
+    monkeypatch.setattr(requests, 'post', post)
+    model = ClaudeChat(model='claude-sonnet-5-5', api_key='fixture', base_url='https://provider.test/v1/',
+                       stream=False).formatter(FunctionCallFormatter())
+    tools = [{'type': 'function', 'function': {'name': 'read', 'parameters': {'type': 'object'}}}]
+    answer = model('Question', tools=tools, _continuation_context='policy-1')
+    history = [{'role': 'user', 'content': 'Question'}, answer]
+    kwargs = {'tools': tools, '_continuation_context': 'policy-1'}
+    if change == 'question': history[0]['content'] = 'Edited question'
+    if change == 'answer': answer['content'] = 'Edited answer'
+    if change == 'arguments': answer['tool_calls'][0]['function']['arguments'] = '{"path":"b"}'
+    if change == 'model': kwargs['model'] = 'other-claude'
+    if change == 'endpoint': kwargs['url'] = 'https://another.test/v1/'
+    if change == 'policy': kwargs['_continuation_context'] = 'policy-2'
+    if change == 'tools': kwargs['tools'] = []
+    if change == 'system': model.prompt('Changed instruction')
+    if change == 'native': answer['_lazyllm_provider_items']['content'][0]['signature'] = 'modified'
+    result = {'role': 'tool', 'tool_call_id': 'a', 'content': 'File'}
+    model({'input': result}, llm_chat_history=history, **kwargs)
+    native = next(m for m in sent[1]['messages'] if m['role'] == 'assistant')
+    if change is None:
+        assert native['content'] == blocks
+    else:
+        assert not any(b['type'] in {'thinking', 'redacted_thinking'} for b in native['content'])
+        assert any(b['type'] == 'tool_use' and b['id'] == 'a' for b in native['content'])
+    assert all('_continuation_context' not in str(body) and '_lazyllm_provider_items' not in str(body) for body in sent)
