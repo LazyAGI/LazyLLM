@@ -1081,7 +1081,7 @@ def test_claude_native_capture_through_http_sse(monkeypatch):
         {'type': 'message_start', 'message': {'usage': {'input_tokens': 12}}},
         {'type': 'content_block_start', 'index': 0,
          'content_block': {'type': 'thinking', 'thinking': '', 'signature': ''}},
-        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'private'}},
+        {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'thinking_delta', 'thinking': 'Progress summary'}},
         {'type': 'content_block_delta', 'index': 0, 'delta': {'type': 'signature_delta', 'signature': 'signed'}},
         {'type': 'content_block_stop', 'index': 0},
         {'type': 'content_block_start', 'index': 1, 'content_block': {'type': 'text', 'text': ''}},
@@ -1095,12 +1095,13 @@ def test_claude_native_capture_through_http_sse(monkeypatch):
     model = ClaudeChat(model='claude-sonnet-5-5', api_key='fixture', base_url='https://provider.test/v1/',
                        stream=True).formatter(FunctionCallFormatter())
     emitted = []
-    monkeypatch.setattr(model, '_stream_output', lambda content, *args, **kwargs: emitted.append(content))
+    monkeypatch.setattr(model, '_stream_output',
+                        lambda content, *args, **kwargs: emitted.append((kwargs.get('cls'), content)))
     result = model('Question')
     assert result['content'] == 'Answer'
     assert result['_lazyllm_provider_items']['content'][0] == {
-        'type': 'thinking', 'thinking': 'private', 'signature': 'signed'}
-    assert ''.join(emitted) == 'Answer'
+        'type': 'thinking', 'thinking': 'Progress summary', 'signature': 'signed'}
+    assert emitted == [('think', 'Progress summary'), (None, 'Answer')]
     assert result['_lazyllm_provider_items']['output_tokens'] == 8
 
 

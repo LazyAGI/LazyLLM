@@ -262,6 +262,8 @@ class ClaudeChat(OnlineChatModuleBase):
                               'completion_tokens': usage.get('output_tokens', -1)}}
         if msg_type == 'content_block_delta':
             delta_obj = msg.get('delta', {})
+            if delta_obj.get('type') == 'thinking_delta':
+                return {'choices': [{'delta': {'reasoning_content': delta_obj.get('thinking', '')}}]}
             if delta_obj.get('type') == 'text_delta':
                 return {'choices': [{'delta': {'role': 'assistant', 'content': delta_obj.get('text', '')}}]}
             if delta_obj.get('type') == 'input_json_delta':
