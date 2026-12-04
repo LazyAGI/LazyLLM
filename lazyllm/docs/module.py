@@ -1746,11 +1746,11 @@ add_example('llms.onlinemodule.supplier.openrouter.OpenRouterChat', '''\
 
 add_chinese_doc('llms.onlinemodule.supplier.worldrouter.WorldRouterChat', '''\
 WorldRouter 在线对话模块，使用 WorldRouter 的 OpenAI 兼容接口。默认 API 地址为
-``https://inference-api.worldrouter.ai/v1/``，默认模型为 ``claude-sonnet-5-5``。
+``https://inference-api.worldrouter.ai/v1/``，默认模型为 ``claude-opus-5-5:value-lite``。
 
 Args:
     base_url (str, optional): WorldRouter 或兼容服务的 API 根地址。
-    model (str, optional): WorldRouter 模型 ID。默认为 ``claude-sonnet-5-5``。
+    model (str, optional): WorldRouter 模型 ID。默认为 ``claude-opus-5-5:value-lite``。
     api_key (str, optional): WorldRouter API Key；未显式传入时从 ``lazyllm.config['worldrouter_api_key']`` 读取。
         可在 https://www.worldrouter.ai/dashboard/api-keys 创建。
     skip_auth (bool): 是否跳过鉴权。仅适用于不要求鉴权的自部署兼容服务，默认为 ``False``。
@@ -1758,11 +1758,11 @@ Args:
 
 add_english_doc('llms.onlinemodule.supplier.worldrouter.WorldRouterChat', '''\
 Online chat module for WorldRouter's OpenAI-compatible API. Its default API root is
-``https://inference-api.worldrouter.ai/v1/`` and its default model is ``claude-sonnet-5-5``.
+``https://inference-api.worldrouter.ai/v1/`` and its default model is ``claude-opus-5-5:value-lite``.
 
 Args:
     base_url (str, optional): API root of WorldRouter or a compatible service.
-    model (str, optional): WorldRouter model ID. Defaults to ``claude-sonnet-5-5``.
+    model (str, optional): WorldRouter model ID. Defaults to ``claude-opus-5-5:value-lite``.
     api_key (str, optional): WorldRouter API key. When omitted, it is read from ``lazyllm.config['worldrouter_api_key']``.
         Create a key at https://www.worldrouter.ai/dashboard/api-keys.
     skip_auth (bool): Whether to omit authentication. Use only with a self-hosted compatible service that requires no authentication. Defaults to ``False``.
@@ -1771,7 +1771,7 @@ Args:
 add_example('llms.onlinemodule.supplier.worldrouter.WorldRouterChat', '''\
 >>> import lazyllm
 >>> chat = lazyllm.OnlineChatModule(
-...     source='worldrouter', model='claude-sonnet-5-5', api_key='your-api-key')
+...     source='worldrouter', model='claude-opus-5-5:value-lite', api_key='your-api-key')
 >>> response = chat('Introduce LazyLLM in one sentence.')
 
 >>> local_chat = lazyllm.OnlineChatModule(

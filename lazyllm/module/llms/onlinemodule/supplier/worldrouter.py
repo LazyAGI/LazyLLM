@@ -12,7 +12,7 @@ class WorldRouterChat(OpenAIChat):
                  skip_auth: bool = False, **kwargs):
         super().__init__(
             base_url=base_url or 'https://inference-api.worldrouter.ai/v1/',
-            model=model or 'claude-sonnet-5-5',
+            model=model or 'claude-opus-5-5:value-lite',
             api_key=api_key,
             stream=stream,
             return_trace=return_trace,
