@@ -1109,3 +1109,106 @@ from lazyllm.tools.tools import KeenableSearch
 keenable = KeenableSearch()
 res = keenable.search('LazyLLM', max_results=3)
 ''')
+
+
+add_chinese_doc('SofyaSearch', '''
+Sofya Search API 封装（https://sofya.co），面向 AI Agent 的网页搜索，结果来自 Sofya 自建的索引。
+
+如何申请 API Key：
+1. 打开 https://sofya.co ，注册并登录。
+2. 在 Dashboard 的 "API keys" 中创建密钥。
+3. 得到 sofya_live_ 开头的 API key，用于请求头 Authorization: Bearer <api_key>。
+4. API 文档：https://sofya.co/docs 。
+
+特点：
+- search_depth 支持 snippets（只返回摘要，最快）和 basic（同时读取网页正文）。
+- topic 支持 general（通用）和 news（新闻）。
+- freshness 按发布时间过滤：day、week、month、year，或 YYYY-MM-DD:YYYY-MM-DD 区间。
+- include_domains / exclude_domains 控制搜索域名范围（各最多 10 个）。
+- include_answer 返回 AI 生成的综合摘要。
+- 每条结果的 extra 中在已知时包含 published_date；search_depth="basic" 时含 content（网页正文预览）。
+
+Args:
+    api_key (str, optional): Sofya API key；为空时从 dynamic_tool_auth["sofya"] 读取。
+    base_url (str): API 根地址，默认 https://sofya.co。
+    timeout (int): 请求超时秒数，默认 30。
+    source_name (str): 结果来源标识，默认 "sofya"。
+''')
+
+add_english_doc('SofyaSearch', '''
+Sofya Search API wrapper (https://sofya.co), web search for AI Agents answered from Sofya's own index.
+
+How to get an API key:
+1. Go to https://sofya.co , sign up and log in.
+2. Create a key under "API keys" on the Dashboard.
+3. Use the sofya_live_ prefixed key as Authorization: Bearer <api_key>.
+4. API docs: https://sofya.co/docs .
+
+Features:
+- search_depth: "snippets" (snippets only, fastest) or "basic" (also reads the page text).
+- topic: "general" (web) or "news".
+- freshness filters by publish date: day, week, month, year, or a YYYY-MM-DD:YYYY-MM-DD range.
+- include_domains / exclude_domains to constrain or block specific domains (up to 10 each).
+- include_answer returns an AI-generated summary.
+- extra in each result contains published_date when known; content (a page text preview) with search_depth="basic".
+
+Args:
+    api_key (str, optional): Sofya API key; when omitted, reads dynamic_tool_auth["sofya"].
+    base_url (str): API base URL, default https://sofya.co.
+    timeout (int): Request timeout in seconds, default 30.
+    source_name (str): Source identifier in results, default "sofya".
+''')
+
+add_example('SofyaSearch', '''
+from lazyllm.tools.tools import SofyaSearch
+sofya = SofyaSearch(api_key='<your_sofya_api_key>')
+res = sofya('machine learning', max_results=5)
+''')
+
+add_chinese_doc('SofyaSearch.search', f'''
+执行 Sofya 网页搜索。
+
+{_GENERAL_SEARCH_GUIDANCE_ZH}
+
+Args:
+    query (str): 搜索关键词或自然语言问题。
+    max_results (int): 返回条数，取值范围 1–20，默认 10；超出范围时按边界处理。
+    search_depth (str): 搜索深度，"snippets"（只返回摘要，默认）或 "basic"（同时读取网页正文）。
+    topic (str): 搜索类别，"general"（通用网页，默认）或 "news"（新闻）。
+    freshness (str, optional): 发布时间过滤，"day"、"week"、"month"、"year" 或 "YYYY-MM-DD:YYYY-MM-DD"。
+    include_domains (List[str], optional): 仅在这些域名内搜索，最多 10 个。
+    exclude_domains (List[str], optional): 排除这些域名，最多 10 个。
+    include_answer (bool): 是否返回 AI 生成的综合摘要，默认 False。
+
+Returns:
+    List[Dict[str, Any]]: 统一格式的搜索结果列表，每条包含 title、url、snippet、source；
+    开启 include_answer 时，末尾追加一条 title 为 "summary" 的结果。
+''')
+
+add_english_doc('SofyaSearch.search', f'''
+Execute Sofya web search.
+
+{_GENERAL_SEARCH_GUIDANCE_EN}
+
+Args:
+    query (str): Search keywords or natural language question.
+    max_results (int): Number of results, 1-20, default 10. Values outside the range are clamped.
+    search_depth (str): "snippets" (snippets only, default) or "basic" (also reads the page text).
+    topic (str): "general" (web, default) or "news".
+    freshness (str, optional): Publish date filter: "day", "week", "month", "year" or "YYYY-MM-DD:YYYY-MM-DD".
+    include_domains (List[str], optional): Only search within these domains, up to 10.
+    exclude_domains (List[str], optional): Exclude these domains, up to 10.
+    include_answer (bool): Whether to return an AI-generated summary, default False.
+
+Returns:
+    List[Dict[str, Any]]: Unified search results, each with title, url, snippet and source.
+    With include_answer, a final item titled "summary" carries the answer.
+''')
+
+add_example('SofyaSearch.search', '''
+from lazyllm.tools.tools import SofyaSearch
+sofya = SofyaSearch(api_key='<your_key>')
+res = sofya.search('LazyLLM', max_results=3)
+# news from the last week, limited to two sites
+res = sofya.search('AI chips', topic='news', freshness='week', include_domains=['reuters.com', 'bbc.com'])
+''')
