@@ -13,6 +13,7 @@ from .search import (
     SciverseSearch,
     TavilySearch,
     KeenableSearch,
+    SofyaSearch,
 )
 from .weather import Weather
 from .calculator import Calculator
@@ -34,6 +35,7 @@ __all__ = [
     'SciverseSearch',
     'TavilySearch',
     'KeenableSearch',
+    'SofyaSearch',
     'Weather',
     'Calculator',
     'JsonExtractor',
