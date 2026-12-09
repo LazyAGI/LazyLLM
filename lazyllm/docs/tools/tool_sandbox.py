@@ -196,3 +196,47 @@ add_sandbox_example('SandboxFusion', """\
 >>> print(result['stdout'].strip())
 ok
 """)
+
+add_sandbox_chinese_doc('FlooSandbox', '''\
+Floo 远程沙箱实现，通过 floo-sandbox SDK 在 Floo 的隔离沙箱中执行代码并获取结果。
+
+支持语言：python / bash。每次执行都会创建一个沙箱，上传工程文件与输入文件，运行结束后拉取输出文件并终止沙箱。
+
+Args:
+    api_key (str): Floo API 密钥，默认来自 config['sandbox_floo_api_key']，也可通过环境变量 FLOO_KEY 提供。
+    app_name (str): 沙箱所属的 Floo 应用名，默认来自 config['sandbox_floo_app_name']。
+    timeout (int): 沙箱存活超时（秒），默认 300。
+    run_timeout (int): 单次代码运行超时（秒），默认 60。
+    project_dir (str | None): 若指定，将工程目录下的 .py 文件上传到沙箱。
+
+Notes:
+    需要安装 floo-sandbox：pip install floo-sandbox。设置 config['sandbox_type'] = 'sandbox_floo' 即可将 code_interpreter 切换到 Floo
+    沙箱。
+''')
+
+add_sandbox_english_doc('FlooSandbox', '''\
+Remote sandbox implementation that executes code in Floo's isolated sandboxes via the floo-sandbox SDK.
+
+Supports python / bash. Each run creates a sandbox, uploads project and input files, fetches output files when done,
+    and terminates the sandbox.
+
+Args:
+    api_key (str): Floo API key, defaults to config['sandbox_floo_api_key']; the FLOO_KEY environment variable is also
+    accepted.
+    app_name (str): name of the Floo app that owns the sandboxes, defaults to config['sandbox_floo_app_name'].
+    timeout (int): sandbox lifetime timeout in seconds, default 300.
+    run_timeout (int): per-run timeout in seconds, default 60.
+    project_dir (str | None): if provided, uploads .py files from the project directory.
+
+Notes:
+    Requires the floo-sandbox package: pip install floo-sandbox. Set config['sandbox_type'] = 'sandbox_floo' to switch
+    code_interpreter to Floo sandboxes.
+''')
+
+add_sandbox_example('FlooSandbox', """\
+>>> from lazyllm.tools.sandbox import FlooSandbox
+>>> sandbox = FlooSandbox(run_timeout=30)
+>>> result = sandbox(code="print('ok')")
+>>> print(result.strip())
+ok
+""")

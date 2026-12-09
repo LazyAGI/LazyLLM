@@ -44,7 +44,7 @@ if TYPE_CHECKING:
         install_skill,
         todo_write,
     )
-    from .sandbox import LazyLLMSandboxBase, DummySandbox, SandboxFusion
+    from .sandbox import LazyLLMSandboxBase, DummySandbox, SandboxFusion, FlooSandbox
     from .classifier import IntentClassifier
     from .sql import SqlManager, MongoDBManager, DBResult, DBStatus, DBManager
     from .sql_call import SqlCall
@@ -141,7 +141,8 @@ _SUBMOD_MAP = {
     'sandbox': [
         'LazyLLMSandboxBase',
         'DummySandbox',
-        'SandboxFusion'
+        'SandboxFusion',
+        'FlooSandbox'
     ],
     'classifier': ['IntentClassifier'],
     'sql': [
