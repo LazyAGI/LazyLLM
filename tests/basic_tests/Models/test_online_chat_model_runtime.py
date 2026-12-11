@@ -773,6 +773,25 @@ def test_non_stream_interruption_survives_module_boundary_with_partial_and_usage
     ]
 
 
+def test_claude_converts_image_url_blocks_in_chat_history():
+    model = ClaudeChat(model='claude-sonnet-5-5', api_key='fixture', stream=False)
+    text = {'type': 'text', 'text': 'Read these images.'}
+    native = {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.test/native.png'}}
+    local = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,YWJj'}}
+    remote = {'type': 'image_url', 'image_url': {'url': 'https://example.test/remote.png'}}
+    history = [{'role': 'user', 'content': [text, local, remote, native]}]
+
+    request, *_ = model._prepare_request('What do they show?', llm_chat_history=history)
+
+    assert request['messages'][0]['content'] == [
+        text,
+        {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'YWJj'}},
+        {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.test/remote.png'}},
+        native,
+    ]
+    assert history[0]['content'] == [text, local, remote, native]
+
+
 def test_claude_keeps_pre_response_transport_retry(monkeypatch):
     module = _module(ClaudeChat)
     calls = 0
