@@ -60,3 +60,40 @@ def test_keenable_caps_max_results_at_50(monkeypatch):
 
     assert calls[0][2]['json']['max_results'] == 50
     assert len(results) == 50
+
+
+def test_keenable_body_has_no_objective_unless_given(monkeypatch):
+    provider = KeenableSearch()
+    calls = _capture(monkeypatch, provider, {'results': []})
+
+    provider.search('lazyllm')
+    provider.search('lazyllm', objective='')
+    provider.search('lazyllm', objective='  \n ')
+
+    assert [c[2]['json'] for c in calls] == [{'query': 'lazyllm', 'max_results': 10}] * 3
+
+
+def test_keenable_forwards_trimmed_and_capped_objective(monkeypatch):
+    provider = KeenableSearch()
+    calls = _capture(monkeypatch, provider, {'results': []})
+
+    provider.search('lazyllm', objective='  Find the 2026 filing deadline for Queensland sole traders.  ')
+    provider.search('lazyllm', objective='é' * 1500)
+
+    first, second = (c[2]['json'] for c in calls)
+    assert first == {
+        'query': 'lazyllm', 'max_results': 10,
+        'objective': 'Find the 2026 filing deadline for Queensland sole traders.'}
+    assert len(second['objective']) == 1000
+
+
+def test_objective_is_offered_by_the_keenable_tool_only():
+    import inspect
+    from lazyllm.tools.tools import search as search_pkg
+
+    assert 'objective' in inspect.signature(KeenableSearch.search).parameters
+    others = [cls for name, cls in vars(search_pkg).items()
+              if inspect.isclass(cls) and issubclass(cls, SearchBase) and cls not in (SearchBase, KeenableSearch)]
+    assert others
+    for cls in others:
+        assert 'objective' not in inspect.signature(cls.search).parameters, cls.__name__
