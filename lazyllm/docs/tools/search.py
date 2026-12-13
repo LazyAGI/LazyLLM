@@ -1109,3 +1109,75 @@ from lazyllm.tools.tools import KeenableSearch
 keenable = KeenableSearch()
 res = keenable.search('LazyLLM', max_results=3)
 ''')
+
+
+add_chinese_doc('WebRouterSearch', '''
+WebRouter 网页搜索封装（https://github.com/Nimbleway/webrouter）。无需 API Key 即可使用，需安装 webrouter>=0.17（Python 3.11+）。
+
+- 未提供 api_key 时使用 WebRouter 的免 Key 搜索后端，并在后端之间自动回退。
+- 不会读取进程环境变量中的服务商 Key；如需使用付费后端，请同时传入 provider（如 "brave"）和 api_key。
+- get_content(item) 通过 WebRouter extract 将网页转为 Markdown 正文，失败时回退到通用的 HTTP 读取。
+- 结果的 extra 中包含实际响应的后端名 backend，以及可用时的 published_date；没有 URL 的结果会被丢弃。
+
+Args:
+    provider (str): WebRouter 后端名，默认 "auto"（自动选择并回退）。
+    api_key (str, optional): 所选后端的 API key，可选；提供时 provider 不能为 "auto"。
+    timeout (int): 请求超时秒数，默认 30。
+    source_name (str): 结果来源标识，默认 "webrouter"。
+''')
+
+add_english_doc('WebRouterSearch', '''
+WebRouter web search wrapper (https://github.com/Nimbleway/webrouter). Works without an API key; requires
+webrouter>=0.17 (Python 3.11+).
+
+- Without api_key, WebRouter's keyless search backends are used, falling back between them automatically.
+- Provider keys in the process environment are never read. To use a keyed backend, pass both provider
+  (for example "brave") and api_key.
+- get_content(item) reads the page as markdown through WebRouter extract and falls back to the shared HTTP reader.
+- Each result's extra holds the backend that answered and, when available, published_date; results without a URL
+  are dropped.
+
+Args:
+    provider (str): WebRouter backend name, default "auto" (automatic selection with fallback).
+    api_key (str, optional): API key for the selected backend, optional; provider must not be "auto" when set.
+    timeout (int): Request timeout in seconds, default 30.
+    source_name (str): Source identifier in results, default "webrouter".
+''')
+
+add_example('WebRouterSearch', '''
+from lazyllm.tools.tools import WebRouterSearch
+webrouter = WebRouterSearch()  # no API key required
+res = webrouter('machine learning', max_results=5)
+''')
+
+add_chinese_doc('WebRouterSearch.search', f'''
+执行 WebRouter 网页搜索。
+
+{_GENERAL_SEARCH_GUIDANCE_ZH}
+
+Args:
+    query (str): 搜索关键词或自然语言问题。
+    max_results (int): 返回条数，默认 10。
+
+Returns:
+    List[Dict[str, Any]]: 统一格式的搜索结果列表，每条包含 title、url、snippet、source。
+''')
+
+add_english_doc('WebRouterSearch.search', f'''
+Execute WebRouter web search.
+
+{_GENERAL_SEARCH_GUIDANCE_EN}
+
+Args:
+    query (str): Search keywords or natural language question.
+    max_results (int): Number of results, default 10.
+
+Returns:
+    List[Dict[str, Any]]: Unified search results, each with title, url, snippet and source.
+''')
+
+add_example('WebRouterSearch.search', '''
+from lazyllm.tools.tools import WebRouterSearch
+webrouter = WebRouterSearch()
+res = webrouter.search('LazyLLM', max_results=3)
+''')
