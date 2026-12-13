@@ -4,6 +4,8 @@ from typing import Dict, Any, List, Optional
 from lazyllm.common import ApiKeyHeaderStrategy
 from .base import SearchBase, _make_result
 
+_MAX_OBJECTIVE_CHARS = 1000  # the API's limit; longer text is cut rather than rejected
+
 
 class KeenableSearch(SearchBase):
 
@@ -20,13 +22,17 @@ class KeenableSearch(SearchBase):
         self._timeout = timeout
 
     @fc_register(host_file='NONE')
-    def search(self, query: str, max_results: int = 10) -> List[Dict[str, Any]]:
+    def search(self, query: str, max_results: int = 10, objective: str = '') -> List[Dict[str, Any]]:
         # Keenable accepts 1-50 results per request; larger values return HTTP 400.
         max_results = min(50, max_results)
+        body: Dict[str, Any] = {'query': query, 'max_results': max_results}
+        objective = (objective or '').strip()[:_MAX_OBJECTIVE_CHARS].strip()
+        if objective:
+            body['objective'] = objective
         path = '/v1/search' if self._get_token() else '/v1/search/public'
         resp = self._request(
             'POST', f'{self._base_url}{path}',
-            json={'query': query, 'max_results': max_results},
+            json=body,
             headers={'X-Keenable-Title': 'LazyLLM'},
             timeout=self._timeout,
         )

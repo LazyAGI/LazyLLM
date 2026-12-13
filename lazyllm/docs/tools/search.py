@@ -1078,6 +1078,14 @@ keenable = KeenableSearch()  # no API key required
 res = keenable('machine learning', max_results=5)
 ''')
 
+_KEENABLE_OBJECTIVE_EN = (
+    'Strongly encouraged: always fill this in. Write 2-3 natural sentences, with no field labels and no '
+    'line breaks, that cover: the facts, figures, dates or names a useful page would state (only ones you'
+    ' actually know; never guess); task context the query does not state (who, where, when, eligibility, '
+    'date window); which kinds of sources count or must be excluded; what is already established from '
+    'earlier steps; and what is still unknown. Do not paste the conversation. At most 1,000 characters.'
+)
+
 add_chinese_doc('KeenableSearch.search', f'''
 执行 Keenable 网页搜索。
 
@@ -1086,6 +1094,7 @@ add_chinese_doc('KeenableSearch.search', f'''
 Args:
     query (str): 搜索关键词或自然语言问题。
     max_results (int): 返回条数，取值范围 1–50，默认 10；超过 50 时按 50 处理。
+    objective (str): 可选。一句到三句话说明本次搜索要达成的目标，供排序模型使用；留空则不发送。最多 1000 个字符。
 
 Returns:
     List[Dict[str, Any]]: 统一格式的搜索结果列表，每条包含 title、url、snippet、source。
@@ -1099,6 +1108,7 @@ Execute Keenable web search.
 Args:
     query (str): Search keywords or natural language question.
     max_results (int): Number of results, 1-50, default 10. Values above 50 are capped at 50.
+    objective (str): {_KEENABLE_OBJECTIVE_EN}
 
 Returns:
     List[Dict[str, Any]]: Unified search results, each with title, url, snippet and source.
