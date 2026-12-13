@@ -5,6 +5,7 @@ from lazyllm.common.bind import _MetaBind
 
 from ...servermodule import LLMBase, StaticParams
 from .base import OnlineChatModuleBase
+from .base.model_request import _ControlledModelCall
 from .base.utils import select_source_with_default_key, resolve_online_params
 from .dynamic_router import _DynamicSourceRouterMixin, dynamic_model_config_context
 
@@ -28,7 +29,7 @@ class _ChatModuleMeta(_MetaBind):
         return super().__instancecheck__(__instance)
 
 
-class OnlineChatModule(_DynamicSourceRouterMixin, LLMBase, metaclass=_ChatModuleMeta):
+class OnlineChatModule(_ControlledModelCall, _DynamicSourceRouterMixin, LLMBase, metaclass=_ChatModuleMeta):
     _dynamic_module_slot = 'chat'
     _dynamic_source_error = 'No source is configured for dynamic LLM source.'
     _timeout = 180
@@ -81,3 +82,21 @@ class OnlineChatModule(_DynamicSourceRouterMixin, LLMBase, metaclass=_ChatModule
         supplier.prompt(getattr(self, '_prompt', None))
         supplier.formatter(getattr(self, '_formatter', None))
         return supplier
+
+    def forward(self, *args, **kwargs):
+        # Suppliers attribute usage to this router. Forward this call's record
+        # to its consumer as well, retaining the router record for tracing.
+        # Failed calls bypass ModuleBase's normal usage cleanup.
+        self._clear_usage()
+        try:
+            return super().forward(*args, **kwargs)
+        finally:
+            records = lazyllm.globals['usage']
+            usage = records.get(self._module_id)
+            parent = self._used_by_moduleid
+            if parent and parent != self._module_id and usage:
+                records[parent] = self.merge_usage_records(records.get(parent) or {}, usage)
+
+    @classmethod
+    def merge_usage_records(cls, existing, usage):
+        return OnlineChatModuleBase.merge_usage_records(existing, usage)

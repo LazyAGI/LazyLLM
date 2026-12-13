@@ -12,8 +12,10 @@ from ..data_models.context import WritingContext
 from ..data_models.multimodal import MediaAssetLibrary
 from ..data_models.revision import (
     GeneratedRevision,
+    IRPlanCompletion,
     LocatedContent,
     LocateResult,
+    MarkdownInsertionContent,
     MarkdownModifyInstruction,
     MarkdownModifyPlan,
     MarkdownPlanCompletion,
@@ -38,6 +40,7 @@ from ..data_models.writer_ir import (
     WriterDocument,
     WriterStage,
 )
+from ..numbering import find_markdown_images
 from ..prompts import (
     GENERATE_MODIFY_PLAN_PROMPT,
     GENERATE_PATCH_SET_PROMPT,
@@ -46,9 +49,11 @@ from ..prompts import (
     REWRITE_MARKDOWN_BLOCK_PROMPT,
 )
 from ..prompts.revision import (
+    COMPLETE_IR_ANCHOR_SCOPES_PROMPT,
     COMPLETE_MARKDOWN_PLAN_FIELDS_PROMPT,
     GENERATE_MARKDOWN_REVISION_BATCH_PROMPT,
     GENERATE_MARKDOWN_REVISION_CONTENT_PROMPT,
+    GENERATE_MARKDOWN_INSERTION_CONTENT_PROMPT,
     GENERATE_MODIFY_PLAN_MARKDOWN_PROMPT,
     LOCATE_REVISION_TARGET_MARKDOWN_PROMPT,
     RETRY_LOCATE_REVISION_TARGET_MARKDOWN_PROMPT,
@@ -64,6 +69,7 @@ from ..utils import (
     validate_writer_tables,
 )
 from ..utils.serialization import markdown_image_sources, markdown_section_range
+from ..utils.image_groups import ImageGroup
 
 
 def apply_patch_to_ir(
@@ -76,12 +82,17 @@ def apply_patch_to_ir(
     validate_writer_tables(document)
     tools._validate_patch(document, patch_set, media_assets=media_assets)
     if not patch_set.hunks \
-            and (patch_set.new_title is None or patch_set.new_title == document.title):
+            and (patch_set.new_title is None or patch_set.new_title == document.title) \
+            and patch_set.image_groups is None:
         raise ValueError('patch contains no document operations.')
     revised_doc = document.model_copy(deep=True)
     revised_doc.ui_editable = False
     if patch_set.new_title is not None:
         revised_doc.title = patch_set.new_title
+    if patch_set.image_groups is not None:
+        revised_doc.metadata['image_groups'] = [
+            ImageGroup.model_validate(group).model_dump() for group in patch_set.image_groups
+        ]
 
     applied: List[str] = []
     for hunk in patch_set.hunks:
@@ -177,7 +188,7 @@ class WriterRevisionTools(WriterToolBase):
             REWRITE_MARKDOWN_BLOCK_PROMPT.format(
                 instruction=requested,
                 markdown_block=old_markdown,
-                context_json=to_prompt_json(writing_context),
+                context_json=to_prompt_json(writing_context.prompt_data()),
             ),
             StringReplace,
         )
@@ -281,6 +292,15 @@ class WriterRevisionTools(WriterToolBase):
         )
         return result.model_dump()
 
+    def _validate_revision_location(self, result, candidate_refs, is_markdown):
+        validate_ref = self._markdown_ref_is_exclusive if is_markdown else self._revision_ref_is_exclusive
+        invalid = [target.content_ref.model_dump(exclude_none=True) for target in result.targets
+                   if not validate_ref(target.content_ref)
+                   or self._content_ref_key(target.content_ref) not in candidate_refs]
+        if invalid:
+            raise ValueError(f'locate_result contains references not in candidates: {invalid}.')
+        return result
+
     def locate_revision_target(
         self,
         task: Any,
@@ -308,6 +328,7 @@ class WriterRevisionTools(WriterToolBase):
             if not candidates:
                 raise ValueError('selection.content_refs contains no valid content references.')
 
+        candidate_refs = {self._content_ref_key(candidate['content_ref']) for candidate in candidates}
         if user_selection and user_selection.content_refs and writing_task.scope == 'selection' \
                 and not (user_selection.text or user_selection.anchor_start or user_selection.anchor_end):
             if len(candidates) != len(selected_refs):
@@ -320,12 +341,14 @@ class WriterRevisionTools(WriterToolBase):
         else:
             prompt_template = LOCATE_REVISION_TARGET_MARKDOWN_PROMPT if is_markdown else LOCATE_REVISION_TARGET_PROMPT
             prompt = prompt_template.format(
-                task_json=to_prompt_json(writing_task),
+                task_json=to_prompt_json(writing_task.prompt_data()),
                 document_content=to_prompt_json(candidates),
+                document_title_json=to_prompt_json(source_doc.title) if not is_markdown else 'null',
             )
             try:
-                locate_result = self._call_llm_structured(prompt, LocateResult)
-            except (ModuleExecutionError, ValueError):
+                locate_result = self._validate_revision_location(
+                    self._call_llm_structured(prompt, LocateResult), candidate_refs, is_markdown)
+            except (ModuleExecutionError, ValueError) as error:
                 retry_prompt = RETRY_LOCATE_REVISION_TARGET_MARKDOWN_PROMPT if is_markdown else '''
 
 Your previous response could not be parsed.
@@ -334,23 +357,10 @@ For Writer IR, every content_ref must be exactly:
 {"node_id": "<node_id copied from a candidate>"}
 node_id must be a string. Do not include heading_path or nest objects inside node_id.
 '''
-                locate_result = self._call_llm_structured(
-                    prompt + retry_prompt,
+                locate_result = self._validate_revision_location(self._call_llm_structured(
+                    prompt + retry_prompt + '\nValidation feedback\n' + str(error)[:4000],
                     LocateResult,
-                )
-        candidate_refs = {
-            self._content_ref_key(candidate['content_ref'])
-            for candidate in candidates
-        }
-        validate_ref = self._markdown_ref_is_exclusive if is_markdown else self._revision_ref_is_exclusive
-        invalid = [
-            target.content_ref.model_dump(exclude_none=True)
-            for target in locate_result.targets
-            if not validate_ref(target.content_ref)
-            or self._content_ref_key(target.content_ref) not in candidate_refs
-        ]
-        if invalid:
-            raise ValueError(f'locate_result contains references not in candidates: {invalid}.')
+                ), candidate_refs, is_markdown)
         located: List[LocatedContent] = []
         seen_refs = set()
         for target in locate_result.targets:
@@ -359,8 +369,6 @@ node_id must be a string. Do not include heading_path or nest objects inside nod
                 seen_refs.add(key)
                 located.append(target)
         locate_result.targets = located
-        if not locate_result.targets and not locate_result.target_title:
-            raise ValueError('locate_result contains no revision targets.')
         locate_result.task_id = writing_task.task_id
         locate_result.doc_id = (
             source_doc.document_id if isinstance(source_doc, WriterDocument) else None
@@ -401,6 +409,7 @@ node_id must be a string. Do not include heading_path or nest objects inside nod
         located = self._unified_model(locate_result, LocateResult)
         writing_context = self._unified_model(context, WritingContext)
         is_markdown = isinstance(source_doc, str)
+        prompt = ''
         plan_schema = MarkdownModifyPlan if is_markdown else ModifyPlan
         prompt_template = GENERATE_MODIFY_PLAN_MARKDOWN_PROMPT if is_markdown else GENERATE_MODIFY_PLAN_PROMPT
         invalid_plan_refs = self._invalid_markdown_plan_refs if is_markdown else self._invalid_plan_refs
@@ -416,7 +425,9 @@ node_id must be a string. Do not include heading_path or nest objects inside nod
             for candidate in self._revision_candidates(source_doc)
         }
         located_refs = [target.content_ref for target in located.targets]
-        if located_refs or located.target_title:
+        if not is_markdown and located.target_title and not located_refs:
+            modify_plan = ModifyPlan(scope='document', title_instruction=writing_task.query)
+        elif located_refs or located.target_title:
             missing = [
                 content_ref.model_dump(exclude_none=True)
                 for content_ref in located_refs
@@ -426,14 +437,18 @@ node_id must be a string. Do not include heading_path or nest objects inside nod
                 raise ValueError(f'locate_result has references absent from document: {missing}.')
 
             prompt = prompt_template.format(
-                task_json=to_prompt_json(writing_task),
+                task_json=to_prompt_json(writing_task.prompt_data()),
                 document_content=(
                     to_prompt_json(self._visible_document(source_doc))
                     if isinstance(source_doc, WriterDocument)
                     else source_doc
                 ),
                 locate_result_json=to_prompt_json(located),
-                context_json=to_prompt_json(writing_context),
+                located_content_json=to_prompt_json([
+                    self._visible_block(source_doc.block_by_id(content_ref.node_id))
+                    for content_ref in located_refs
+                ]) if not is_markdown else 'null',
+                context_json=to_prompt_json(writing_context.prompt_data()),
             )
             modify_plan = self._call_llm_structured(prompt, plan_schema)
             invalid_shapes = invalid_plan_refs(modify_plan)
@@ -465,15 +480,11 @@ locator kind per reference. Return valid JSON only.
 
         if is_markdown:
             modify_plan = self._unified_markdown_modify_plan(modify_plan)
+        else:
+            modify_plan = self._complete_ir_anchor_scopes(writing_task, source_doc, modify_plan)
 
-        modify_plan = self._normalize_modify_plan(
-            modify_plan,
-            writing_task,
-            located_refs,
-            valid_refs,
-            document=source_doc if isinstance(source_doc, WriterDocument) else None,
-            target_title=located.target_title,
-        )
+        modify_plan = self._normalize_generated_modify_plan(
+            modify_plan, writing_task, located, valid_refs, source_doc, prompt)
 
         result = self._save_artifacts(
             {'modify_plan': modify_plan},
@@ -492,6 +503,24 @@ locator kind per reference. Return valid JSON only.
         )
         return result.model_dump()
 
+    def _normalize_generated_modify_plan(self, plan, task, located, valid_refs, document, prompt):
+        located_refs = [target.content_ref for target in located.targets]
+        try:
+            return self._normalize_modify_plan(
+                plan, task, located_refs, valid_refs,
+                document=document if isinstance(document, WriterDocument) else None,
+                target_title=located.target_title,
+            )
+        except ValueError as error:
+            if not isinstance(document, str) or not located_refs:
+                raise
+            retry_prompt = RETRY_MODIFY_PLAN_MARKDOWN_PROMPT.format(
+                invalid_shapes=to_prompt_json([{'error': str(error)}]), previous_plan_json=to_prompt_json(plan))
+            corrected = self._unified_markdown_modify_plan(
+                self._call_llm_structured(prompt + retry_prompt, MarkdownModifyPlan))
+            return self._normalize_modify_plan(
+                corrected, task, located_refs, valid_refs, document=None, target_title=located.target_title)
+
     def generate_patch_set(
         self,
         document: Any,
@@ -500,6 +529,7 @@ locator kind per reference. Return valid JSON only.
         media_assets: Any = None,
         *,
         prompt: Optional[str] = None,
+        task: Any = None,
     ) -> dict:
         source_doc = self._unified_model(document, WriterDocument)
         plan = self._unified_model(modify_plan, ModifyPlan)
@@ -515,7 +545,7 @@ locator kind per reference. Return valid JSON only.
             prompt = prompt if prompt is not None else GENERATE_PATCH_SET_PROMPT.format(
                 document_json=to_prompt_json(self._visible_document(source_doc)),
                 modify_plan_json=to_prompt_json(plan),
-                context_json=to_prompt_json(writing_context),
+                context_json=self._task_context_prompt(writing_context, task),
             )
             content_instructions = [item for item in plan.instructions
                                     if item.modify_type in {'create', 'update'}]
@@ -554,18 +584,20 @@ locator kind per reference. Return valid JSON only.
         modify_plan: Any,
         context: Any,
         media_assets: Any = None,
+        *, task: Any = None,
     ) -> dict:
         source = self._unified_document(document)
         if isinstance(source, WriterDocument):
             return self.generate_patch_set(
-                source, modify_plan, context, media_assets=media_assets)
-        return self.generate_string_replace_set(source, modify_plan, context)
+                source, modify_plan, context, media_assets=media_assets, task=task)
+        return self.generate_string_replace_set(source, modify_plan, context, task=task)
 
     def generate_string_replace_set(
         self,
         document: Any,
         modify_plan: Any,
         context: Any,
+        *, task: Any = None,
     ) -> dict:
         source = self._unified_document(document)
         if isinstance(source, WriterDocument):
@@ -582,13 +614,13 @@ locator kind per reference. Return valid JSON only.
         if plan.instructions or plan.title_instruction:
             if len(plan.instructions) == 1 and plan.instructions[0].modify_type == 'move' \
                     and not plan.title_instruction:
-                replace_set = self._generate_markdown_move_replacements(source, plan, writing_context)
-            elif any(instr.modify_type == 'delete'
+                replace_set = self._generate_markdown_move_replacements(source, plan, writing_context, task=task)
+            elif any(instr.modify_type in {'create', 'delete'}
                      or (instr.target_scope != 'fragment' and instr.modify_type == 'update')
                      for instr in plan.instructions):
-                replace_set = self._generate_scoped_markdown_replacements(source, plan, writing_context)
+                replace_set = self._generate_scoped_markdown_replacements(source, plan, writing_context, task=task)
             else:
-                replace_set = self._generate_model_markdown_replacements(source, plan, writing_context)
+                replace_set = self._generate_model_markdown_replacements(source, plan, writing_context, task=task)
             replace_set.replace_set_id = (
                 replace_set.replace_set_id or f'replace-{writing_context.context_id}'
             )
@@ -607,12 +639,12 @@ locator kind per reference. Return valid JSON only.
         ).model_dump()
 
     def _generate_model_markdown_replacements(
-        self, source: str, plan: MarkdownModifyPlan, context: WritingContext,
+        self, source: str, plan: MarkdownModifyPlan, context: WritingContext, task: Any = None,
     ) -> StringReplaceSet:
         prompt = GENERATE_STRING_REPLACE_SET_PROMPT.format(
             document_content=source,
             modify_plan_json=to_prompt_json(plan),
-            context_json=to_prompt_json(context),
+            context_json=self._task_context_prompt(context, task),
         )
         generated = self._call_llm_structured(prompt, StringReplaceSet)
         try:
@@ -634,6 +666,13 @@ locator kind per reference. Return valid JSON only.
                 heading_path=reference.heading_path, occurrence=reference.occurrence,
             )
         start, end = (0, len(source)) if reference.document_root else self._markdown_section_range(source, reference)
+        if instruction.target_scope == 'image':
+            text = instruction.locator_text or ''
+            images = [image for image in find_markdown_images(source[start:end])
+                      if text and text in {image.raw, image.caption, f'![{image.caption}]'}]
+            if instruction.modify_type != 'delete' or len(images) != 1:
+                raise ValueError('Markdown image deletion must identify exactly one image in its referenced section.')
+            return images[0].raw
         if instruction.target_scope == 'fragment':
             text = instruction.locator_text or ''
             section = source[start:end]
@@ -642,8 +681,22 @@ locator kind per reference. Return valid JSON only.
             return text
         return source[start:end]
 
+    def _markdown_insertion_content(
+        self, source: str, instruction: MarkdownModifyInstruction, anchor: str, content: str,
+    ) -> str:
+        replacement = StringReplace(old_string=anchor, new_string='', content_ref=instruction.content_ref)
+        start, end = self._markdown_replacement_range(source, replacement)
+        offset = start if instruction.position == 'before' else end
+        left, right = source[:offset], source[offset:]
+        if instruction.target_scope != 'fragment':
+            content = content.strip('\r\n')
+            newline = '\r\n' if '\r\n' in source else '\n'
+            content = (self._markdown_move_separator(left, content, newline) + content
+                       + (self._markdown_move_separator(content, right, newline) if right.strip() else ''))
+        return content + anchor if instruction.position == 'before' else anchor + content
+
     def _generate_markdown_move_replacements(
-        self, source: str, plan: MarkdownModifyPlan, context: WritingContext,
+        self, source: str, plan: MarkdownModifyPlan, context: WritingContext, task: Any = None,
     ) -> StringReplaceSet:
         instruction, = plan.instructions
         try:
@@ -685,7 +738,7 @@ locator kind per reference. Return valid JSON only.
             self._execute_markdown_replacements(source, result)
             return result
         except ValueError:
-            return self._generate_model_markdown_replacements(source, plan, context)
+            return self._generate_model_markdown_replacements(source, plan, context, task=task)
 
     def _prepare_markdown_fragment_move(
         self, source: str, removal: StringReplace, insertion: StringReplace, position: str,
@@ -767,13 +820,13 @@ locator kind per reference. Return valid JSON only.
         return current
 
     def _generate_scoped_markdown_replacements(  # noqa: C901
-        self, source: str, plan: MarkdownModifyPlan, context: WritingContext,
+        self, source: str, plan: MarkdownModifyPlan, context: WritingContext, task: Any = None,
     ) -> StringReplaceSet:
         instructions = {f'instruction-{index}': instruction
                         for index, instruction in enumerate(plan.instructions, start=1)}
         located: Dict[str, str] = {}
         for key, instruction in instructions.items():
-            if instruction.modify_type == 'delete' or (
+            if instruction.modify_type in {'create', 'delete'} or (
                 instruction.target_scope != 'fragment' and instruction.modify_type == 'update'
             ):
                 try:
@@ -783,23 +836,31 @@ locator kind per reference. Return valid JSON only.
                 except ValueError:
                     pass
         if not located:
-            return self._generate_model_markdown_replacements(source, plan, context)
+            return self._generate_model_markdown_replacements(source, plan, context, task=task)
 
         update_keys = {key for key in located if instructions[key].modify_type == 'update'}
+        insertion_keys = {key for key in located if instructions[key].modify_type == 'create'}
+        content_keys = update_keys | insertion_keys
         replacement_keys = set(instructions) - set(located)
         if plan.title_instruction:
             replacement_keys.add('title')
         try:
             generated = MarkdownRevisionBatch()
-            if len(instructions) == 1 and update_keys and not plan.title_instruction:
-                key, = update_keys
-                prompt = GENERATE_MARKDOWN_REVISION_CONTENT_PROMPT.format(
+            if len(instructions) == 1 and content_keys and not plan.title_instruction:
+                key, = content_keys
+                is_create = key in insertion_keys
+                template = (GENERATE_MARKDOWN_INSERTION_CONTENT_PROMPT if is_create
+                            else GENERATE_MARKDOWN_REVISION_CONTENT_PROMPT)
+                prompt = template.format(
                     instruction_json=to_prompt_json(instructions[key]),
                     markdown_block=located[key],
-                    context_json=to_prompt_json(context),
+                    context_json=self._task_context_prompt(context, task),
                 )
-                generated.contents[key] = self._call_llm_structured(prompt, MarkdownRevisionContent)
-            elif update_keys or replacement_keys:
+                if is_create:
+                    generated.insertions[key] = self._call_llm_structured(prompt, MarkdownInsertionContent)
+                else:
+                    generated.contents[key] = self._call_llm_structured(prompt, MarkdownRevisionContent)
+            elif content_keys or replacement_keys:
                 prompt = GENERATE_MARKDOWN_REVISION_BATCH_PROMPT.format(
                     document_content=source,
                     operations_json=to_prompt_json([
@@ -807,10 +868,11 @@ locator kind per reference. Return valid JSON only.
                         for key, instruction in instructions.items()
                     ]),
                     title_instruction_json=to_prompt_json(plan.title_instruction),
-                    context_json=to_prompt_json(context),
+                    context_json=self._task_context_prompt(context, task),
                 )
                 generated = self._call_llm_structured(prompt, MarkdownRevisionBatch)
-            if set(generated.contents) != update_keys or set(generated.replacements) != replacement_keys:
+            if set(generated.contents) != update_keys or set(generated.insertions) != insertion_keys \
+                    or set(generated.replacements) != replacement_keys:
                 raise ValueError('Markdown revision batch must implement exactly the requested operation keys.')
             if any(not replacements for replacements in generated.replacements.values()):
                 raise ValueError('Markdown revision batch must not omit an operation with an empty replacement list.')
@@ -823,7 +885,11 @@ locator kind per reference. Return valid JSON only.
                     continue
                 old_string = located[key]
                 new_string = ''
-                if key in update_keys:
+                if key in insertion_keys:
+                    new_string = self._markdown_insertion_content(
+                        source, instruction, old_string, generated.insertions[key].insert_text,
+                    )
+                elif key in update_keys:
                     new_string = generated.contents[key].new_string
                     trailing_breaks = old_string[len(old_string.rstrip('\r\n')):]
                     new_string = new_string.rstrip('\r\n') + trailing_breaks
@@ -841,7 +907,7 @@ locator kind per reference. Return valid JSON only.
         except ValueError:
             pass
         # Overlap, changed heading references, or invalid batch output use the whole-plan model path.
-        return self._generate_model_markdown_replacements(source, plan, context)
+        return self._generate_model_markdown_replacements(source, plan, context, task=task)
 
     def _markdown_replacements_are_independent(self, source: str, replacements: StringReplaceSet) -> bool:
         ranges = sorted(
@@ -866,12 +932,12 @@ locator kind per reference. Return valid JSON only.
         source: str,
         plan: Optional[MarkdownModifyPlan] = None,
     ) -> None:
-        image_line = re.compile(r'!\[[^\]]*\]\([^)]*\)')
         for replacement in replace_set.replacements:
             old = (replacement.old_string or '').strip()
             if not old.startswith('!['):
                 continue
-            if not image_line.fullmatch(old):
+            images = find_markdown_images(old)
+            if len(images) != 1 or images[0].raw != old:
                 raise ValueError(
                     f'Image replacement {replacement.replacement_id!r} old_string '
                     'must be a complete image line.'
@@ -951,13 +1017,11 @@ locator kind per reference. Return valid JSON only.
                 revised,
                 self._node_id(instruction.content_ref, 'content_ref'),
                 instruction.position,
+                instruction.anchor_scope,
             )
+            created = [self._new_block(revised.stage, content) for content in blocks]
             siblings = self._children_for_parent(revised, parent_id)
-            for offset, content in enumerate(blocks):
-                siblings.insert(
-                    index + offset,
-                    self._new_block(revised.stage, content),
-                )
+            siblings[index:index] = created
             return
 
         if instruction.modify_type == 'move':
@@ -982,7 +1046,7 @@ locator kind per reference. Return valid JSON only.
         target: WriterBlock,
         content: RevisionBlockContent,
     ) -> None:
-        if content.children:
+        if content.children and (target.type != 'heading' or content.type not in {None, 'heading'}):
             raise ValueError('update content cannot replace a block subtree.')
         if content.type is not None:
             target.type = content.type
@@ -1074,9 +1138,31 @@ locator kind per reference. Return valid JSON only.
         document: WriterDocument,
         destination_node_id: str,
         position: str,
+        anchor_scope: Optional[str] = None,
     ) -> Tuple[Optional[str], int]:
         parent_id, index = self._block_parent_index(document, destination_node_id)
-        return parent_id, index + int(position == 'after')
+        if position != 'after':
+            return parent_id, index
+        anchor = document.block_by_id(destination_node_id)
+        if anchor_scope == 'block' and anchor.type == 'heading' and anchor.children:
+            return anchor.node_id, 0
+        index += 1
+        level = self._heading_level(anchor)
+        if anchor_scope == 'section' and level is not None:
+            siblings = self._children_for_parent(document, parent_id)
+            while index < len(siblings):
+                following_level = self._heading_level(siblings[index])
+                if following_level is not None and following_level <= level:
+                    break
+                index += 1
+        return parent_id, index
+
+    @staticmethod
+    def _heading_level(block: WriterBlock) -> Optional[int]:
+        level = block.numbering.get('level')
+        if block.type == 'heading' and type(level) is int and 1 <= level <= 9:
+            return level
+        return None
 
     def apply_patch(
         self,
@@ -1271,9 +1357,11 @@ locator kind per reference. Return valid JSON only.
             target_doc_id=source.document_id,
             new_title=revised.title if source.title != revised.title else None,
             hunks=hunks,
+            image_groups=revised.metadata.get('image_groups', [])
+            if source.metadata.get('image_groups', []) != revised.metadata.get('image_groups', []) else None,
             meta={'source': 'document_diff'},
         )
-        if patch.hunks or patch.new_title is not None:
+        if patch.hunks or patch.new_title is not None or patch.image_groups is not None:
             applied, _ = apply_patch_to_ir(source, patch, media_assets=media_assets)
             self._assert_revision_applied(applied, revised)
         else:
@@ -1373,6 +1461,7 @@ locator kind per reference. Return valid JSON only.
             'stage': document.stage,
             'title': document.title,
             'blocks': [cls._visible_block(block) for block in document.blocks],
+            'image_groups': document.metadata.get('image_groups', []),
         }
 
     @classmethod
@@ -1453,6 +1542,11 @@ locator kind per reference. Return valid JSON only.
                     and normalized[-1].modify_type == 'create' \
                     and self._content_ref_key(normalized[-1].content_ref) == content_key \
                     and normalized[-1].position == instr.position \
+                    and normalized[-1].anchor_scope == instr.anchor_scope \
+                    and (not isinstance(instr, MarkdownModifyInstruction) or (
+                        instr.target_scope == getattr(normalized[-1], 'target_scope', None)
+                        and instr.locator_text == getattr(normalized[-1], 'locator_text', None)
+                        and (instr.target_scope == 'section' or instr.locator_text))) \
                     and normalized[-1].visual_instruction is None \
                     and instr.visual_instruction is None:
                 normalized[-1].instruction += f'\n{instr.instruction}'
@@ -1561,20 +1655,23 @@ locator kind per reference. Return valid JSON only.
                     'revision visual preferred_strategy is not supported for its visual_type.'
                 )
 
-        if document is None or instruction.modify_type not in {'update', 'move'}:
+        if document is None or instruction.modify_type != 'update':
             return
         node_id = instruction.content_ref.node_id
         target = document.block_by_id(node_id) if node_id else None
         if target is not None and target.type == 'image':
-            raise ValueError('existing image blocks cannot be updated or moved.')
+            raise ValueError('existing image blocks cannot be updated.')
 
     def _revision_candidates(self, document: WriterDocument | str) -> List[Dict[str, Any]]:
         if isinstance(document, WriterDocument):
+            layout = self._document_layout(document)
             return [
                 {
                     'content_ref': ContentRef(node_id=block.node_id),
                     'type': block.type,
                     'content': block.content,
+                    'parent_node_id': layout[block.node_id][0],
+                    'heading_level': self._heading_level(block),
                 }
                 for block in document.iter_blocks()
                 if block.editable or block.type in {'image', 'table', 'table_row'}
@@ -1623,6 +1720,27 @@ locator kind per reference. Return valid JSON only.
                     invalid.append(reference.model_dump(exclude_none=True))
         return invalid
 
+    def _complete_ir_anchor_scopes(
+        self, task: WritingTask, document: WriterDocument, plan: ModifyPlan,
+    ) -> ModifyPlan:
+        missing = {index for index, instruction in enumerate(plan.instructions, start=1)
+                   if instruction.modify_type == 'create' and instruction.anchor_scope is None}
+        if not missing:
+            return plan
+        prompt = COMPLETE_IR_ANCHOR_SCOPES_PROMPT.format(
+            task_json=to_prompt_json(task.prompt_data()), previous_plan_json=to_prompt_json(plan),
+            missing_indexes_json=to_prompt_json(sorted(missing)),
+            document_content=to_prompt_json(self._visible_document(document)),
+        )
+        completion = self._call_llm_structured(prompt, IRPlanCompletion, trace_label='ir_anchor_scope_completion')
+        indexes = [entry.instruction_index for entry in completion.instructions]
+        if len(indexes) != len(missing) or set(indexes) != missing:
+            raise ValueError('IR plan completion must fill each missing anchor_scope exactly once.')
+        completed = plan.model_copy(deep=True)
+        for entry in completion.instructions:
+            completed.instructions[entry.instruction_index - 1].anchor_scope = entry.anchor_scope
+        return completed
+
     @classmethod
     def _markdown_ref_is_exclusive(cls, content_ref: ContentRef) -> bool:
         return not (content_ref.node_id or content_ref.placeholder_id) and cls._revision_ref_is_exclusive(content_ref)
@@ -1643,7 +1761,7 @@ locator kind per reference. Return valid JSON only.
             if not isinstance(instruction, MarkdownModifyInstruction):
                 continue
             required = {}
-            if instruction.target_scope == 'paragraph' or (
+            if instruction.target_scope in {'paragraph', 'image'} or (
                 instruction.modify_type == 'move' and instruction.target_scope == 'fragment'
             ):
                 required['locator_text'] = f'{instruction.target_scope} requires non-empty locator_text'
@@ -1798,10 +1916,9 @@ locator kind per reference. Return valid JSON only.
 
         hunk_ids: set = set()
         for hunk in patch.hunks:
-            if hunk.hunk_id:
-                if hunk.hunk_id in hunk_ids:
-                    raise ValueError(f'patch contains duplicate hunk_id {hunk.hunk_id!r}.')
-                hunk_ids.add(hunk.hunk_id)
+            if hunk.hunk_id and hunk.hunk_id in hunk_ids:
+                raise ValueError(f'patch contains duplicate hunk_id {hunk.hunk_id!r}.')
+            hunk_ids.add(hunk.hunk_id)
             target = document.block_by_id(hunk.target_node_id)
             if hunk.modify_type == 'create':
                 if hunk.block is None:
@@ -1809,10 +1926,10 @@ locator kind per reference. Return valid JSON only.
                 for block in hunk.block.iter_blocks():
                     if block.type == 'image':
                         self._validate_image_block(block, media_assets)
-            elif hunk.modify_type in {'update', 'move'} \
+            elif hunk.modify_type == 'update' \
                     and target is not None \
                     and target.type == 'image':
-                raise ValueError('existing image blocks cannot be updated or moved.')
+                raise ValueError('existing image blocks cannot be updated.')
             if hunk.modify_type == 'update' \
                     and hunk.block is not None \
                     and hunk.block.type == 'image':

@@ -333,7 +333,9 @@ Args:
     **options: 传给 ToolRetrieval 的配置。required 为必需原子工具名；groups 为可检索组；
         estimate_tokens 估算工具定义占用；threshold_tokens 限制模型继续新增工具的软阈值。
         可选 group_members 定义动态组到原子成员的映射，group_descriptions 提供组描述；
-        state_store 提供 read/update 持久状态事务，skill_dependencies 解析 Skill 依赖。
+        state_store 提供 read/update 持久状态事务；状态保留 loaded、skills 和 mcp_bindings
+        （已加载 MCP 名称到不透明工具 identity 的映射）。恢复可选 MCP 工具时名称及 identity 必须匹配，
+        缺少绑定或身份改变的记录不会恢复。skill_dependencies 解析 Skill 依赖。
         可选 validate_load 接收候选 schema 列表，在初始化、加载及 Skill 依赖的状态提交前校验；
         抛出异常时不提交状态。Host/Skill 新增不受软阈值限制，但仍接受该校验。
 
@@ -353,7 +355,9 @@ Args:
         searchable groups; estimate_tokens estimates schema usage; threshold_tokens sets the soft
         threshold for further model-initiated additions. Optional group_members maps dynamic groups
         to atomic members, and group_descriptions supplies group descriptions. state_store provides
-        read/update state transactions; skill_dependencies resolves Skill dependencies. Optional
+        read/update state transactions, preserving loaded, skills and mcp_bindings (loaded MCP names
+        mapped to opaque tool identities). Optional MCP tools restore only when both name and identity
+        match; missing or changed bindings do not restore. skill_dependencies resolves Skill dependencies. Optional
         validate_load receives candidate schemas before initialization, load, or Skill state commits;
         raising rejects the transaction. Host/Skill additions bypass the soft threshold but still
         undergo this validation.
@@ -1285,6 +1289,7 @@ add_chinese_doc('ReactAgent', '''\
 ReactAgent是按照 `Thought->Action->Observation->Thought...->Finish` 的流程一步一步的通过LLM和工具调用来显示解决用户问题的步骤，以及最后给用户的答案。
 
 Args:
+    final_summary_call (Optional[Callable[[str], Any]]): 可选的最终总结调用回调，接收框架生成的总结提示；宿主可绑定当前模型、预算、deadline 和取消。未配置时使用原 LLM，总结失败语义保持不变；此回调不参与历史压缩。
     before_model_request (Optional[Callable[[], None]]): 工具快照、历史压缩及预算校验前的同步准备回调。
         异常阻止本次请求，不增加轮次，不在上下文预览或强制总结时执行。拒绝异步回调和非 None 返回值。
     llm: 大语言模型实例，用于生成推理和工具调用决策
@@ -1328,6 +1333,7 @@ add_english_doc('ReactAgent', '''\
 ReactAgent follows the `Thought->Action->Observation->Thought...->Finish` loop to solve user tasks step by step through LLM reasoning and tool calls, then delivers a final answer.
 
 Args:
+    final_summary_call (Optional[Callable[[str], Any]]): Optional final-answer callback receiving the summary prompt. The host can bind its effective model, budget, deadline and cancellation. Defaults to the original LLM and preserves summary failure behavior. Separate from history compaction.
     before_model_request (Optional[Callable[[], None]]): Synchronous host preparation before the tool snapshot,
         history compaction and validation. Exceptions abort preparation. Does not create extra rounds or run during
         context previews or forced summaries. Async callbacks and non-None return values are rejected.
@@ -2047,7 +2053,6 @@ add_example('ContextRelevance', ['''\
 '''])
 
 
-
 #http_request/http_request.py
 add_chinese_doc('HttpRequest', '''\
 通用 HTTP 请求执行器。
@@ -2652,9 +2657,6 @@ Args:
     lazy (bool): 是否使用 lazy 模式，默认 True。``pick_first_valid=True`` 时自动忽略此参数（强制非 lazy）。
     pick_first_valid (bool): 是否启用 N选1 模式，默认 False。启用后从子工具中选择第一个凭据有效的工具暴露给 LLM；
         所有工具仍全量注册到 ``_tool_call``，每次 ``get_description`` 调用时实时检查凭据状态，不同 session 可选出不同工具。
-    auto_activate (Optional[List[Union[str, Callable[[str], bool]]]]): 自动激活规则列表。元素可以是正则字符串（大小写不敏感匹配）
-        或 ``Callable[[str], bool]``。当用户输入匹配任一规则时，``ToolManager.sync_active_groups`` 会自动激活该 lazy 工具组
-        （及其祖先路径），无需 LLM 先调用 gateway。也可传入单个规则（非 list）。默认 ``None``（不自动激活）。
     key_source: 凭据来源，格式与 ``InstanceToolGroup`` 的 ``key_source`` 参数相同。凭据不可用时整个工具组从 LLM 可见列表中隐藏。
 ''')
 
@@ -2699,10 +2701,6 @@ Args:
     lazy (bool): Whether to use lazy mode. Defaults to True. Ignored (forced False) when ``pick_first_valid=True``.
     pick_first_valid (bool): Whether to enable pick-first-valid mode. Defaults to False. When enabled, only the first child tool with a valid credential is exposed to the LLM.
         All tools are still registered in ``_tool_call``; the credential check runs on every ``get_description`` call, so different sessions can select different tools.
-    auto_activate (Optional[List[Union[str, Callable[[str], bool]]]]): Auto-activation rules. Each item may be a regex string
-        (matched case-insensitively) or a ``Callable[[str], bool]``. When user input matches any rule,
-        ``ToolManager.sync_active_groups`` activates this lazy group (and its ancestor path) without requiring the LLM
-        to call the gateway first. A single rule (non-list) is also accepted. Defaults to ``None`` (no auto-activation).
     key_source: Credential source, same format as the ``key_source`` parameter of ``InstanceToolGroup``. When the credential is unavailable, the entire tool group is hidden from the LLM.
 ''')
 
@@ -2933,68 +2931,6 @@ Returns:
     ModuleTool: The gateway tool instance representing the entry point of this tool group.
 ''')
 
-add_toolsmgr_chinese_doc('ToolGroup.get_auto_active_groups', '''\
-根据用户输入文本，返回应自动激活的 lazy 工具组名称集合。
-
-匹配逻辑：
-
-- 若本工具组的 ``auto_activate`` 规则命中（正则大小写不敏感，或 callable 返回真值），或任一子 ``ToolContainer`` 命中，
-  则在结果中包含本工具组名称（仅当 ``lazy=True`` 时），并合并所有子容器返回的组名。
-- 嵌套场景下会递归收集子组命中结果，同时把祖先 lazy 组一并加入，以便 ``get_description`` 能正确展开整条路径。
-- 无规则命中且子组也未命中时返回空集合。
-
-Args:
-    text (str): 用户输入文本（通常来自当前轮 query）。
-
-Returns:
-    Set[str]: 应自动激活的工具组名称集合。
-''')
-
-add_toolsmgr_english_doc('ToolGroup.get_auto_active_groups', '''\
-Returns the set of lazy tool group names that should be auto-activated given the user input text.
-
-Matching rules:
-
-- If this group's ``auto_activate`` rules match (regex, case-insensitive; or a callable returning a truthy value),
-  or any child ``ToolContainer`` matches, the result includes this group's name (only when ``lazy=True``)
-  and merges all group names returned by child containers.
-- In nested groups, child matches are collected recursively and ancestor lazy groups are included as well,
-  so ``get_description`` can expand the full activation path.
-- Returns an empty set when neither this group nor any child matches.
-
-Args:
-    text (str): User input text (typically the current-turn query).
-
-Returns:
-    Set[str]: Set of tool group names that should be auto-activated.
-''')
-
-add_toolsmgr_example('ToolGroup.get_auto_active_groups', '''\
->>> from lazyllm.tools.agent.toolsManager import ToolGroup
->>> def alpha() -> str:
-...     \"\"\"Alpha tool.
-...
-...     Returns:
-...         str: Result.
-...     \"\"\"
-...     return 'a'
-...
->>> group = ToolGroup(
-...     tools=[alpha], name='grp', desc='Group',
-...     auto_activate=[r'https?://[^\\s]+\\.example\\.com'],
-... )
->>> sorted(group.get_auto_active_groups('read https://team.example.com/doc'))
-['grp']
->>> group.get_auto_active_groups('hello')
-set()
->>>
->>> # Nested: matching an inner rule also activates ancestor lazy groups
->>> inner = ToolGroup(tools=[alpha], name='inner', desc='Inner', auto_activate=['special-link'])
->>> outer = ToolGroup(tools=[inner], name='outer', desc='Outer')
->>> sorted(outer.get_auto_active_groups('open special-link'))
-['inner', 'outer']
-''')
-
 
 add_toolsmgr_chinese_doc('ToolGroup.get_activation_path', '''\
 返回激活指定工具组所需的祖先路径（含目标组自身）。
@@ -3119,38 +3055,6 @@ Returns:
     List[str]: List of leaf tool names.
 ''')
 
-add_toolsmgr_chinese_doc('ToolContainer.get_auto_active_groups', '''\
-根据用户输入文本，返回应自动激活的 lazy 工具组名称集合。
-
-基类默认实现返回空集合。子类（如 ``ToolGroup``、``ToolGroupWrapper``）可覆盖此方法，
-实现基于 ``auto_activate`` 规则或内部委托的匹配逻辑。``ToolManager.sync_active_groups`` 会调用该方法。
-
-Args:
-    text (str): 用户输入文本。
-
-Returns:
-    Set[str]: 应自动激活的工具组名称集合；基类恒返回空集合。
-''')
-
-add_toolsmgr_english_doc('ToolContainer.get_auto_active_groups', '''\
-Returns the set of lazy tool group names that should be auto-activated given the user input text.
-
-The base implementation returns an empty set. Subclasses (such as ``ToolGroup`` and ``ToolGroupWrapper``)
-may override this method to implement matching via ``auto_activate`` rules or by delegating to an inner
-container. ``ToolManager.sync_active_groups`` invokes this method.
-
-Args:
-    text (str): User input text.
-
-Returns:
-    Set[str]: Set of tool group names that should be auto-activated; always empty for the base class.
-''')
-
-add_toolsmgr_example('ToolContainer.get_auto_active_groups', '''\
->>> from lazyllm.tools.agent.toolsManager import ToolContainer
->>> ToolContainer().get_auto_active_groups('anything')
-set()
-''')
 
 add_toolsmgr_chinese_doc('ToolContainer.get_activation_path', '''\
 返回激活指定工具组所需的祖先路径（含目标组自身）。
@@ -3298,48 +3202,6 @@ Returns:
     List[Dict]: List of tool description dicts, or an empty list when the credential is absent.
 ''')
 
-add_toolsmgr_chinese_doc('ToolGroupWrapper.get_auto_active_groups', '''\
-若凭据不可用，或内部对象不是 ``ToolContainer``，则返回空集合；否则委托给内部工具组的
-``get_auto_active_groups``。
-
-Args:
-    text (str): 用户输入文本。
-
-Returns:
-    Set[str]: 应自动激活的工具组名称集合。
-''')
-
-add_toolsmgr_english_doc('ToolGroupWrapper.get_auto_active_groups', '''\
-Returns an empty set when the credential is unavailable or the inner object is not a ``ToolContainer``;
-otherwise delegates to the inner tool group's ``get_auto_active_groups``.
-
-Args:
-    text (str): User input text.
-
-Returns:
-    Set[str]: Set of tool group names that should be auto-activated.
-''')
-
-add_toolsmgr_example('ToolGroupWrapper.get_auto_active_groups', '''\
->>> from lazyllm.tools.agent.toolsManager import ToolGroup, ToolGroupWrapper
->>> def alpha() -> str:
-...     \"\"\"Alpha tool.
-...
-...     Returns:
-...         str: Result.
-...     \"\"\"
-...     return 'a'
-...
->>> group = ToolGroup(
-...     tools=[alpha], name='grp', desc='Group',
-...     auto_activate=['special-link'],
-... )
->>> wrapper = ToolGroupWrapper(group, key_source=None)
->>> sorted(wrapper.get_auto_active_groups('open special-link'))
-['grp']
->>> wrapper.get_auto_active_groups('hello')
-set()
-''')
 
 add_toolsmgr_chinese_doc('ToolGroupWrapper.get_activation_path', '''\
 若凭据不可用，或内部对象不是 ``ToolContainer``，则返回空集合；否则委托给内部工具组的

@@ -1,7 +1,5 @@
 import ast
 import copy
-import functools
-import hashlib
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
 import json as std_json
@@ -15,7 +13,6 @@ from lazyllm.common.utils import SecurityVisitor
 from lazyllm.flow.flow import FlowException
 from typing import Callable, Any, Union, Optional, get_type_hints, List, Dict, Type, Set
 import inspect
-import re
 import time
 import threading
 import uuid
@@ -138,6 +135,7 @@ class ModuleTool(ModuleBase, metaclass=LazyLLMRegisterMetaClass):
         return hints
 
     def _load_function_schema(self, func: Callable) -> Type[BaseModel]:
+        self._mcp_input_schema = copy.deepcopy(getattr(func, '__mcp_input_schema__', None))
         parsed_docstring = docstring_parser.parse(self._description)
         doc_type_hints = self._parse_type_from_docstring(parsed_docstring)
 
@@ -145,7 +143,7 @@ class ModuleTool(ModuleBase, metaclass=LazyLLMRegisterMetaClass):
         # commonly use structured request models that are not imported here.
         annotation_func = inspect.unwrap(func)
         func_type_hints = get_type_hints(
-            annotation_func, getattr(annotation_func, '__globals__', globals()), locals())
+            annotation_func, getattr(annotation_func, '__globals__', globals()), locals(), include_extras=True)
 
         func_return = func_type_hints.get('return')
         doc_return = doc_type_hints.get('return')
@@ -352,6 +350,7 @@ print(f'{SANDBOX_TOOL_RESULT_PREFIX}{{result}}')  # noqa print
 '''
 
 _base_fc_register = lazyllm.Register(ModuleTool, ['apply'], default_group='tool')
+_TEMP_TOOL_REGISTRATION_LOCK = threading.RLock()
 _RUNTIME_METADATA_FIELDS = {
     'execute_in_sandbox',
     'input_files_parm',
@@ -492,6 +491,10 @@ def _build_tool_desc(tool: 'ModuleTool') -> Dict:
         if key not in {'title', 'properties'}
     }
     parameters['properties'] = args
+    if tool._mcp_input_schema is not None:
+        # An MCP schema can contain constraints not representable by a Python
+        # signature, including root unions and references into $defs.
+        parameters = copy.deepcopy(tool._mcp_input_schema)
     return {
         'type': 'function',
         'function': {
@@ -506,7 +509,6 @@ class ToolContainer:
     def get_flat_tools(self) -> Dict[str, 'ModuleTool']: raise NotImplementedError
     def get_description(self, active_groups: Optional[Set[str]] = None) -> List[Dict]: raise NotImplementedError
     def get_leaf_names(self) -> List[str]: raise NotImplementedError
-    def get_auto_active_groups(self, text: str) -> Set[str]: return set()
     def get_activation_path(self, group_name: str) -> Set[str]: return set()
 
 
@@ -514,18 +516,11 @@ class ToolGroup(ToolContainer):
     def __init__(self, tools: List[Any], name: str, desc: str = '', lazy: bool = True,
                  prefix: Optional[Union[bool, str]] = True, _outer_prefix: Optional[str] = None,
                  pick_first_valid: bool = False,
-                 discoverable: bool = False,
-                 auto_activate: Optional[List[Union[str, Callable[[str], bool]]]] = None):
+                 discoverable: bool = False):
         self._name, self._desc, self._lazy = name, desc, lazy and not pick_first_valid
         self._discoverable = discoverable
         self._activate = None
         self._pick_first_valid = pick_first_valid
-        self._auto_activate = list(auto_activate) if isinstance(auto_activate, (list, tuple)) \
-            else [auto_activate] if auto_activate else []
-        for rule in self._auto_activate:
-            if not callable(rule) and not isinstance(rule, str):
-                raise TypeError('auto_activate rules must be regex strings or callables')
-            if isinstance(rule, str): re.compile(rule)
         own_prefix: Optional[str] = name if prefix is True or prefix == '' \
             else None if prefix is False or prefix is None else prefix
         effective_prefix = f'{_outer_prefix}_{own_prefix}' if _outer_prefix and own_prefix \
@@ -601,20 +596,6 @@ class ToolGroup(ToolContainer):
     def get_leaf_names(self) -> List[str]:
         return [self._gateway_tool.name] if self._lazy else self._leaf_names
 
-    def get_auto_active_groups(self, text: str) -> Set[str]:
-        matched = any(
-            bool(rule(text)) if callable(rule) else bool(re.search(rule, text, re.IGNORECASE))
-            for rule in self._auto_activate
-        )
-        child_groups = {
-            group_name
-            for child in self._children if isinstance(child, ToolContainer)
-            for group_name in child.get_auto_active_groups(text)
-        }
-        if matched or child_groups:
-            return child_groups | ({self._name} if self._lazy else set())
-        return set()
-
     def get_activation_path(self, group_name: str) -> Set[str]:
         if self._name == group_name:
             return {self._name}
@@ -652,11 +633,13 @@ class ToolGroup(ToolContainer):
         )
         _gateway_apply.__name__ = f'get_{group_name}_methods'
 
-        register('tmp_tool')(_gateway_apply)
-        tool_cls = lazyllm.tmp_tool.resolve(_gateway_apply.__name__)
-        tool = tool_cls()
-        lazyllm.tmp_tool.remove(_gateway_apply.__name__)
-        return tool
+        with _TEMP_TOOL_REGISTRATION_LOCK:
+            register('tmp_tool')(_gateway_apply)
+            try:
+                tool_cls = lazyllm.tmp_tool.resolve(_gateway_apply.__name__)
+                return tool_cls()
+            finally:
+                lazyllm.tmp_tool.remove(_gateway_apply.__name__)
 
 
 class SkipMixin:
@@ -734,9 +717,8 @@ class InstanceToolGroup(SkipMixin, ToolGroup):
         ]
         name = instance.__class__.__name__
         desc = getattr(type(instance), '__doc__', '') or ''
-        auto_activate = getattr(type(instance), '__tool_auto_activate__', None)
         ToolGroup.__init__(self, tools=tools, name=name, desc=desc, lazy=lazy, prefix=False,
-                           auto_activate=auto_activate, discoverable=discoverable)
+                           discoverable=discoverable)
 
     @property
     def _tools(self) -> Dict[str, 'ModuleTool']:
@@ -764,10 +746,6 @@ class ToolGroupWrapper(SkipMixin, ToolContainer):
         if self.should_skip(): return []
         return self._inner.get_description(active_groups) if isinstance(self._inner, ToolContainer) \
             else [_build_tool_desc(self._inner)]
-
-    def get_auto_active_groups(self, text: str) -> Set[str]:
-        if self.should_skip() or not isinstance(self._inner, ToolContainer): return set()
-        return self._inner.get_auto_active_groups(text)
 
     def get_activation_path(self, group_name: str) -> Set[str]:
         if self.should_skip() or not isinstance(self._inner, ToolContainer): return set()
@@ -812,21 +790,22 @@ def _build_tool_from_element(
         group = ToolGroup(tools=element['tools'], name=element['name'], desc=element['desc'],
                           lazy=element.get('lazy', True), prefix=element.get('prefix', None),
                           _outer_prefix=_outer_prefix, pick_first_valid=pick_first_valid,
-                          discoverable=element.get('discoverable', False),
-                          auto_activate=element.get('auto_activate'))
+                          discoverable=element.get('discoverable', False))
         if key_source is not None:
             return ToolGroupWrapper(group, key_source)
         return group
     if callable(element):
         schema_func = element
-        register('tmp_tool')(element)
-        try:
-            # The registry wraps callables in a generated method whose module globals
-            # differ from the callable's defining module. Keep the original callable
-            # as the schema source so forward references and structured models resolve.
-            return lazyllm.tmp_tool.resolve(element.__name__)(schema_func=schema_func)
-        finally:
-            lazyllm.tmp_tool.remove(element.__name__)
+        # Registrations are process-global, while closures belong to one run.
+        # Resolve and remove atomically so parallel same-named tools cannot
+        # reuse another run's callable or remove its pending registration.
+        with _TEMP_TOOL_REGISTRATION_LOCK:
+            register('tmp_tool')(element)
+            try:
+                # Preserve the original callable's schema globals.
+                return lazyllm.tmp_tool.resolve(element.__name__)(schema_func=schema_func)
+            finally:
+                lazyllm.tmp_tool.remove(element.__name__)
     raise TypeError(f'ToolGroup child must be a ModuleTool, ToolGroup, dict, or callable, got {type(element)}')
 
 
@@ -848,46 +827,12 @@ def _resolve_registration_tool(tool):
     return tool
 
 
-def _alias_mcp_tool(tool, name):
-    if isinstance(tool, tuple) and len(tool) == 2:
-        return (_alias_mcp_tool(tool[0], name), tool[1])
-
-    # MCP schemas are cached across requests. Wrap rather than rename the cached
-    # callable; wraps preserves its explicit signature, annotations and metadata.
-    @functools.wraps(tool)
-    def invoke(*args, **kwargs):
-        return tool(*args, **kwargs)
-
-    invoke.__name__ = name
-    return invoke
-
-
-def _disambiguate_mcp_tools(tools):
-    result = []
-    for tool in tools:
-        target = tool[0] if isinstance(tool, tuple) and len(tool) == 2 else tool
-        metadata = _get_tool_runtime_metadata(target)
-        if metadata and metadata.tool_source == 'mcp' and metadata.tool_origin and metadata.tool_identity:
-            # Identity is opaque; only the adapter knows its encoding.
-            # Always alias: adding/removing other tools must not change saved names.
-            wire_name = getattr(target, '__mcp_tool_name__', None) or 'mcp'
-            prefix = re.sub(r'[^a-zA-Z0-9_]', '_', wire_name)
-            if prefix[:1].isdigit():
-                prefix = '_' + prefix
-            digest = hashlib.sha256(metadata.tool_identity.encode()).hexdigest()[:12]
-            suffix = f'_mcp_{digest}'
-            tool = _alias_mcp_tool(tool, f'{prefix[:64 - len(suffix)]}{suffix}')
-        result.append(tool)
-    # Exact final-name collisions are rejected by the normal duplicate validation.
-    return result
-
-
 class ToolManager(ModuleBase):
 
     def __init__(self, tools: List[Union[str, Callable]], return_trace: bool = False, sandbox=None):
         super().__init__(return_trace=return_trace)
         tools = [_resolve_registration_tool(tool) for tool in tools]
-        self._tools = [_build_tool_from_element(element) for element in _disambiguate_mcp_tools(tools)]
+        self._tools = [_build_tool_from_element(element) for element in tools]
         self._format_tools()
         self._tools_desc = self._transform_to_openai_function()
         self._sandbox = sandbox

@@ -22,7 +22,9 @@ from lazyllm.tools.writer.data_models import (
     WritingTask,
 )
 from lazyllm.tools.writer.data_models.multimodal import VisualInstruction
-from lazyllm.tools.writer.data_models.revision import GeneratedRevision, RevisionBlockContent
+from lazyllm.tools.writer.data_models.revision import (
+    GeneratedRevision, RevisionBlockContent, MarkdownModifyInstruction, MarkdownModifyPlan,
+)
 from lazyllm.tools.writer.utils import load_artifact_json
 from lazyllm.tools.writer.tools.revision_tools import (
     WriterRevisionTools,
@@ -82,7 +84,7 @@ def _image_library(tmp_path, need_id='instr-image'):
     )
 
 
-def test_revision_candidates_include_read_only_table_structure():
+def test_revision_candidates_preserve_parent_and_heading_structure():
     row = WriterBlock(
         node_id='row', type='table_row', editable=False, children=[
             WriterBlock(node_id='cell-a', type='table_cell', content='A1'),
@@ -92,12 +94,16 @@ def test_revision_candidates_include_read_only_table_structure():
     table = WriterBlock(
         node_id='table', type='table', children=[row], editable=False,
     )
+    heading = WriterBlock(node_id='heading', type='heading', numbering={'level': 2}, children=[table])
     candidates = WriterRevisionTools()._revision_candidates(WriterDocument(
-        document_id='doc-1', blocks=[table],
+        document_id='doc-1', blocks=[heading],
     ))
 
     assert [(item['type'], item['content']) for item in candidates] == [
-        ('table', ''), ('table_row', ''), ('table_cell', 'A1'), ('table_cell', 'B1'),
+        ('heading', ''), ('table', ''), ('table_row', ''), ('table_cell', 'A1'), ('table_cell', 'B1'),
+    ]
+    assert [(item['parent_node_id'], item['heading_level']) for item in candidates] == [
+        (None, 2), ('heading', None), ('table', None), ('row', None), ('row', None),
     ]
 
 
@@ -279,7 +285,7 @@ def test_image_update_policy_distinguishes_user_patch_from_persisted_sync():
             block=updated_image,
         )],
     )
-    with pytest.raises(ValueError, match='cannot be updated or moved'):
+    with pytest.raises(ValueError, match='cannot be updated'):
         apply_patch_to_ir(source, update_patch)
 
     persisted = apply_persisted_patch_hunk(source, update_patch.hunks[0])
@@ -299,8 +305,9 @@ def test_image_update_policy_distinguishes_user_patch_from_persisted_sync():
             index=0,
         )],
     )
-    with pytest.raises(ValueError, match='cannot be updated or moved'):
-        apply_patch_to_ir(source, move_patch)
+    moved, _ = apply_patch_to_ir(source, move_patch)
+    assert [block.node_id for block in moved.blocks] == ['image-existing', 'anchor']
+    assert moved.blocks[0] == image
 
 
 def test_document_diff_round_trips_arbitrary_visible_edits():
@@ -407,8 +414,46 @@ def test_locate_revision_target_supports_ir_and_markdown():
         assert located_plain_text.targets[0].content_ref.document_root is True
 
 
-def test_normalize_move_plan_uses_destination_ref():
+def test_locate_revision_target_accepts_no_change(tmp_path):
+    tool = WriterRevisionTools(llm=MagicMock(), artifact_store=str(tmp_path))
+    with patch.object(tool, '_call_llm_structured', return_value=LocateResult(target_title=False, targets=[])) as call:
+        result = tool.locate_revision_target(
+            WritingTask(query='Fix any spelling errors.', task_type='revise'),
+            '# Paper\n\n## Methods\n\nNo spelling errors.', WritingContext(context_id='no-change'))
+    assert load_artifact_json(result['artifact_path'], LocateResult).targets == []
+    call.assert_called_once()
+
+
+@pytest.mark.parametrize('corrected', [True, False])
+def test_locator_corrects_invalid_candidate_once(tmp_path, corrected):
+    task = WritingTask(query='Revise Methods', task_type='revise')
+    context = WritingContext(context_id='ctx-1')
+    invalid = LocateResult(target_title=False,
+                           targets=[LocatedContent(content_ref=ContentRef(heading_path=['Papper', 'Methods']))])
+    valid = LocateResult(target_title=False,
+                         targets=[LocatedContent(content_ref=ContentRef(heading_path=['Paper', 'Methods']))])
+    tool = WriterRevisionTools(llm=MagicMock(), artifact_store=str(tmp_path))
+    with patch.object(tool, '_call_llm_structured', side_effect=[invalid, valid if corrected else invalid]) as call:
+        if corrected:
+            result = tool.locate_revision_target(task, '# Paper\n\n## Methods\n\nBody.', context)
+            located = load_artifact_json(result['artifact_path'], LocateResult)
+            assert located.targets[0].content_ref.heading_path == ['Paper', 'Methods']
+        else:
+            with pytest.raises(ValueError, match='references not in candidates'):
+                tool.locate_revision_target(task, '# Paper\n\n## Methods\n\nBody.', context)
+    assert call.call_count == 2
+    assert 'Papper' in call.call_args.args[0]
+    assert 'Validation feedback' in call.call_args.args[0]
+
+
+@pytest.mark.parametrize('block_type', ['paragraph', 'image'])
+def test_normalize_move_plan_uses_destination_ref(block_type):
     tool = WriterRevisionTools()
+    document = WriterDocument(
+        document_id='doc-1', stage='final',
+        blocks=[_image_block('move') if block_type == 'image' else _block('move', 'Body'),
+                _block('anchor', 'Anchor')],
+    )
     source_ref = ContentRef(node_id='move')
     destination_ref = ContentRef(node_id='anchor')
     plan = ModifyPlan(
@@ -424,9 +469,10 @@ def test_normalize_move_plan_uses_destination_ref():
 
     normalized = tool._normalize_modify_plan(
         plan,
-        WritingTask(query='移动段落', task_type='revise'),
+        WritingTask(query='Move content', task_type='revise'),
         [source_ref],
         {tool._content_ref_key(source_ref), tool._content_ref_key(destination_ref)},
+        document=document,
     )
 
     assert normalized.instructions[0].destination_ref == destination_ref
@@ -500,7 +546,10 @@ def test_content_ref_key_preserves_non_ir_locator_identity():
         ('document_root',)
 
 
-def test_normalize_create_plan_merges_content_refs_with_same_node_id():
+@pytest.mark.parametrize('first_scope,second_scope,count', [
+    (None, None, 1), ('section', 'section', 1), ('section', 'block', 2),
+])
+def test_normalize_create_plan_merges_only_same_node_and_scope(first_scope, second_scope, count):
     content_ref = ContentRef(node_id='anchor')
     enriched_ref = ContentRef(node_id='anchor', heading_path=['第一章'])
     plan = ModifyPlan(
@@ -510,12 +559,14 @@ def test_normalize_create_plan_merges_content_refs_with_same_node_id():
                 content_ref=content_ref,
                 modify_type='create',
                 position='after',
+                anchor_scope=first_scope,
                 instruction='新增第一段',
             ),
             ModifyInstruction(
                 content_ref=enriched_ref,
                 modify_type='create',
                 position='after',
+                anchor_scope=second_scope,
                 instruction='新增第二段',
             ),
         ],
@@ -528,8 +579,8 @@ def test_normalize_create_plan_merges_content_refs_with_same_node_id():
         {WriterRevisionTools._content_ref_key(content_ref)},
     )
 
-    assert len(normalized.instructions) == 1
-    assert normalized.instructions[0].instruction == '新增第一段\n新增第二段'
+    assert len(normalized.instructions) == count
+    assert '\n'.join(item.instruction for item in normalized.instructions) == '新增第一段\n新增第二段'
 
 
 def test_normalize_create_plan_requires_position():
@@ -750,16 +801,21 @@ def test_generate_markdown_replace_set_uses_modify_plan_image_need():
     assert generated.replacements[0].new_string.endswith('media-placeholder://IMAGE-1)')
 
 
-def test_markdown_replace_rejects_partial_image_old_string():
-    markdown = '# 测试文档\n\n## 第一章\n\n![原图](media-asset://asset-1|/tmp/image.png)\n'
+@pytest.mark.parametrize('suffix', ['', ' 附加文字'])
+def test_markdown_replace_requires_complete_image_source(suffix):
+    image = '![原图](media-asset://asset-1|/tmp/image_(1).png)'
+    markdown = '# 测试文档\n\n## 第一章\n\n' + image + '\n'
     replace_set = StringReplaceSet(replacements=[StringReplace(
         content_ref=ContentRef(heading_path=['测试文档', '第一章']),
-        old_string='![原图](media-asset://asset-1|/tmp/image.png) 附加文字',
+        old_string=image + suffix,
         new_string='',
     )])
 
-    with pytest.raises(ValueError, match='complete image line'):
+    if not suffix:
         WriterRevisionTools()._validate_string_replace_images(replace_set, markdown)
+    else:
+        with pytest.raises(ValueError, match='complete image line'):
+            WriterRevisionTools()._validate_string_replace_images(replace_set, markdown)
 
 
 @pytest.mark.parametrize('bad_image', [
@@ -841,3 +897,22 @@ def test_apply_string_replace_updates_plain_text_document():
             revised = stream.read()
 
     assert revised == '修改后的内容'
+
+
+def test_markdown_plan_reference_mismatch_gets_one_scoped_correction(tmp_path):
+    selected = ContentRef(heading_path=['Paper', 'Method'])
+    other = ContentRef(heading_path=['Paper', 'Results'])
+    plans = [MarkdownModifyPlan(scope='section', instructions=[MarkdownModifyInstruction(
+        content_ref=reference, target_scope='section', modify_type='update', instruction='Improve the method.',
+    )]) for reference in [other, selected]]
+    tool = WriterRevisionTools(llm=MagicMock(), artifact_store=str(tmp_path))
+    with patch.object(tool, '_call_llm_structured', side_effect=plans) as generate:
+        output = tool.generate_modify_plan(
+            WritingTask(query='Improve the method.', task_type='revise'),
+            '# Paper\n\n## Method\n\nOriginal method.\n\n## Results\n\nProtected results.',
+            LocateResult(target_title=False, targets=[LocatedContent(content_ref=selected)]),
+            WritingContext(context_id='scope-correction'),
+        )
+    plan = load_artifact_json(output['artifact_path'], ModifyPlan)
+    assert generate.call_count == 2
+    assert plan.instructions[0].content_ref == selected

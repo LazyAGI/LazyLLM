@@ -7,7 +7,8 @@ from lazyllm.tools.agent.toolsManager import (
 from lazyllm.tools.agent.reactAgent import ReactAgent
 from lazyllm.common import LazyLLMRegisterMetaClass
 from lazyllm import locals as lazyllm_locals, init_session
-from typing import List, Literal
+from typing import Annotated, List, Literal
+from pydantic import Field, ValidationError
 
 def _gen_wrapped_moduletool(func):
     if 'tmp_tool' not in LazyLLMRegisterMetaClass.all_clses:
@@ -18,6 +19,17 @@ def _gen_wrapped_moduletool(func):
     return wrapped_module
 
 class TestToolManager:
+    def test_annotated_constraints_survive_tool_schema_resolution(self):
+        def positive_count(count: Annotated[int, Field(gt=0)]):
+            '''Accept a positive count.'''
+            return count
+
+        tool = ToolManager([positive_count]).all_tools[0]
+        assert tool.params_schema.model_json_schema()['properties']['count']['exclusiveMinimum'] == 0
+        assert tool._validate_input({'count': 1}) == {'count': 1}
+        with pytest.raises(ValidationError):
+            tool._validate_input({'count': 0})
+
     def test_enum_func(self):
         def func(s: Literal['a', 'b', 'c']):
             '''
@@ -432,7 +444,6 @@ class TestToolGroup:
         t1 = self._tool('alpha')
         tm = ToolManager([dict(
             name='grp', desc='Group', tools=[t1],
-            auto_activate=[r'邮箱|飞书|https?://'],
         )])
 
         tm.sync_active_groups(input)
@@ -446,7 +457,7 @@ class TestToolGroup:
     def test_nested_keywords_do_not_expand_ancestors(self):
         t1 = self._tool('alpha')
         tm = ToolManager([dict(name='outer', desc='Outer', tools=[
-            dict(name='inner', desc='Inner', tools=[t1], auto_activate='special-link'),
+            dict(name='inner', desc='Inner', tools=[t1]),
         ])])
 
         tm.sync_active_groups('open special-link')
@@ -491,7 +502,7 @@ class TestToolGroup:
     def test_react_execution_and_context_inspection_prepare_identical_tools(self):
         t1 = self._tool('alpha')
         tm = ToolManager([dict(
-            name='grp', desc='Group', tools=[t1], auto_activate='special-link',
+            name='grp', desc='Group', tools=[t1],
         )])
         agent = object.__new__(ReactAgent)
         object.__setattr__(agent, '_tools_manager', tm)

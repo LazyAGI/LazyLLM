@@ -78,6 +78,16 @@ add_writer_execution_english_doc('WriterExecutionTools.execute_writing_subtasks'
 Execute writing subtasks from an outline in parallel while recording retries, progress, and results.
 ''')
 
+add_writer_models_chinese_doc('WritingContext.prompt_data', '''
+返回用于模型提示词和上下文缓存指纹的有效内容，排除存储标识和诊断元数据。
+保留事实、来源、摘要、风格，以及存在文档摘要时的摘要类型。
+''')
+
+add_writer_models_english_doc('WritingContext.prompt_data', '''
+Return effective content for model prompts and context cache fingerprints, excluding storage IDs and diagnostic metadata.
+Preserve facts, sources, summaries, style, and summary kind when a document summary exists.
+''')
+
 add_writer_models_chinese_doc('WriterDocument.iter_blocks', '''
 按文档顺序遍历全部内容块。
 ''')
@@ -305,6 +315,10 @@ _add_bilingual_docs(
     [
         ('WriterDraftingTools.generate_short_document', '根据整篇短文写作计划生成无章节标题的 Markdown 或 Writer IR 草稿。',
          'Generate a flat Markdown or Writer IR draft from a whole-document short writing plan.'),
+        ('WriterDraftingTools.finalize_section_media',
+         '根据章节指令和配图计划，在草稿副本中绑定已生成素材、移除缺失的可选配图并恢复原文图片；必需素材缺失时报错。',
+         'Bind resolved media, remove missing optional visuals, and restore source images in a draft copy; '
+         'raise an error if required media is missing.'),
         ('WriterDraftingTools.stream_short_document', '流式生成无章节标题的 Markdown 或 Writer IR 短文预览。',
          'Stream a flat Markdown or Writer IR short-document preview.'),
         ('WriterDraftingTools.stream_short_document_ir', '流式生成无章节标题的 Writer IR 短文及其 Markdown 预览。',
@@ -531,6 +545,9 @@ _add_bilingual_docs(
     functools.partial(utils.add_chinese_doc, module=importlib.import_module('lazyllm.tools.writer.templates.wechat.base')),
     functools.partial(utils.add_english_doc, module=importlib.import_module('lazyllm.tools.writer.templates.wechat.base')),
     [
+        ('WeChatTemplate.block_style',
+         '按区块类型返回模板 CSS 属性映射，默认返回空映射。',
+         'Return template CSS properties for the given block kind, defaulting to an empty mapping.'),
         ('WeChatTemplate.heading_style',
          '返回当前微信公众号模板的标题 CSS 属性映射，用于生成内联样式。',
          'Return the template CSS property mapping for heading levels clamped to 1–3 for inline rendering.'),
@@ -560,3 +577,26 @@ _add_bilingual_docs(
          'Return the template CSS property mapping for ordered or unordered list markers for inline rendering.'),
     ],
 )
+
+utils.add_chinese_doc('ImageGroup.validate_images', '''\
+验证图片组中的引用不重复；使用规范化来源地址和出现序号判断唯一性。
+
+Returns:
+    ImageGroup: 当前已验证的图片组。
+
+Raises:
+    ValueError: 包含重复图片引用。
+''', module=importlib.import_module('lazyllm.tools.writer.utils.image_groups'))
+
+utils.add_english_doc('ImageGroup.validate_images', '''\
+Validate unique image references using normalized source URLs and occurrence indices.
+
+Returns:
+    ImageGroup: The validated image group.
+
+Raises:
+    ValueError: The group contains duplicate image references.
+''', module=importlib.import_module('lazyllm.tools.writer.utils.image_groups'))
+
+add_writer_models_chinese_doc('WritingTask.prompt_data', '''返回模型使用的任务要求，移除顶层任务标识、元数据和可省略的空值；保留资源与选区信息。''')
+add_writer_models_english_doc('WritingTask.prompt_data', '''Return task requirements without top-level tracking IDs, metadata or optional empty values; preserve resources and selections.''')
