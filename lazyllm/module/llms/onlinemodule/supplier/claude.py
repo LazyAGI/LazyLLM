@@ -103,6 +103,28 @@ class ClaudeChat(OnlineChatModuleBase):
             extension['native_digest'] = self._digest(extension['content'])
         return message
 
+    def _normalize_message_images(self, message):
+        content = message.get('content')
+        if not isinstance(content, list):
+            return message
+        blocks = []
+        for block in content:
+            if not isinstance(block, dict) or block.get('type') != 'image_url':
+                blocks.append(block)
+                continue
+            image = block.get('image_url')
+            url = image.get('url') if isinstance(image, dict) else None
+            if isinstance(url, str) and url.startswith(('http://', 'https://')):
+                blocks.extend(self._format_vl_chat_image_url(url, None))
+                continue
+            if isinstance(url, str):
+                metadata, separator, data = url.partition(',')
+                if separator and data and metadata.startswith('data:image/') and metadata.endswith(';base64'):
+                    blocks.extend(self._format_vl_chat_image_url(data, metadata[5:-7]))
+                    continue
+            raise ValueError('Claude image_url content must contain an HTTP URL or a base64 image data URL')
+        return {**message, 'content': blocks}
+
     def _prepare_request_data(self, data: Dict[str, Any]) -> Dict[str, Any]:
         return self._prepare_request_data_with_context(data, None)
 
@@ -124,7 +146,8 @@ class ClaudeChat(OnlineChatModuleBase):
             resets.append(True)
             return None
         if data.get('messages'):
-            data['messages'] = self._messages_with_tool_blocks(data['messages'], restore)
+            messages = [self._normalize_message_images(message) for message in data['messages']]
+            data['messages'] = self._messages_with_tool_blocks(messages, restore)
         if resets:
             import lazyllm
             lazyllm.LOG.info(f'Claude reasoning continuity reset for {len(resets)} changed message prefixes')

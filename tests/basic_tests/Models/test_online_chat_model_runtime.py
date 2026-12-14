@@ -773,6 +773,25 @@ def test_non_stream_interruption_survives_module_boundary_with_partial_and_usage
     ]
 
 
+def test_claude_converts_image_url_blocks_in_chat_history():
+    model = ClaudeChat(model='claude-sonnet-5-5', api_key='fixture', stream=False)
+    text = {'type': 'text', 'text': 'Read these images.'}
+    native = {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.test/native.png'}}
+    local = {'type': 'image_url', 'image_url': {'url': 'data:image/png;base64,YWJj'}}
+    remote = {'type': 'image_url', 'image_url': {'url': 'https://example.test/remote.png'}}
+    history = [{'role': 'user', 'content': [text, local, remote, native]}]
+
+    request, *_ = model._prepare_request('What do they show?', llm_chat_history=history)
+
+    assert request['messages'][0]['content'] == [
+        text,
+        {'type': 'image', 'source': {'type': 'base64', 'media_type': 'image/png', 'data': 'YWJj'}},
+        {'type': 'image', 'source': {'type': 'url', 'url': 'https://example.test/remote.png'}},
+        native,
+    ]
+    assert history[0]['content'] == [text, local, remote, native]
+
+
 def test_claude_keeps_pre_response_transport_retry(monkeypatch):
     module = _module(ClaudeChat)
     calls = 0
@@ -1106,7 +1125,7 @@ def test_claude_native_capture_through_http_sse(monkeypatch):
 
 
 @pytest.mark.parametrize('change', [
-    None, 'question', 'answer', 'arguments', 'model', 'endpoint', 'policy', 'tools', 'system', 'native',
+    None, 'image', 'question', 'answer', 'arguments', 'model', 'endpoint', 'policy', 'tools', 'system', 'native',
 ])
 def test_claude_replays_signed_blocks_only_with_matching_request_prefix(monkeypatch, change):
     from copy import deepcopy
@@ -1124,10 +1143,13 @@ def test_claude_replays_signed_blocks_only_with_matching_request_prefix(monkeypa
     model = ClaudeChat(model='claude-sonnet-5-5', api_key='fixture', base_url='https://provider.test/v1/',
                        stream=False).formatter(FunctionCallFormatter())
     tools = [{'type': 'function', 'function': {'name': 'read', 'parameters': {'type': 'object'}}}]
-    answer = model('Question', tools=tools, _continuation_context='policy-1')
-    history = [{'role': 'user', 'content': 'Question'}, answer]
+    image = {'type': 'image_url', 'image_url': {'url': 'https://example.test/original.png'}}
+    prior = [{'role': 'user', 'content': [image]}, {'role': 'assistant', 'content': 'Image received'}]
+    answer = model('Question', llm_chat_history=prior, tools=tools, _continuation_context='policy-1')
+    history = [*prior, {'role': 'user', 'content': 'Question'}, answer]
+    if change == 'image': image['image_url']['url'] = 'https://example.test/edited.png'
     kwargs = {'tools': tools, '_continuation_context': 'policy-1'}
-    if change == 'question': history[0]['content'] = 'Edited question'
+    if change == 'question': history[-2]['content'] = 'Edited question'
     if change == 'answer': answer['content'] = 'Edited answer'
     if change == 'arguments': answer['tool_calls'][0]['function']['arguments'] = '{"path":"b"}'
     if change == 'model': kwargs['model'] = 'other-claude'
@@ -1138,7 +1160,7 @@ def test_claude_replays_signed_blocks_only_with_matching_request_prefix(monkeypa
     if change == 'native': answer['_lazyllm_provider_items']['content'][0]['signature'] = 'modified'
     result = {'role': 'tool', 'tool_call_id': 'a', 'content': 'File'}
     model({'input': result}, llm_chat_history=history, **kwargs)
-    native = next(m for m in sent[1]['messages'] if m['role'] == 'assistant')
+    native = next(m for m in reversed(sent[1]['messages']) if m['role'] == 'assistant')
     if change is None:
         assert native['content'] == blocks
     else:
