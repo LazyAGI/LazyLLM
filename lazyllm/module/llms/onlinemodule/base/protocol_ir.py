@@ -142,6 +142,10 @@ class MessageIR:
         if self.native_item is not None:
             return [deepcopy(self.native_item)]
         extensions = self.attributes.get(_PROVIDER_ITEMS, {}) if self.role == 'assistant' else {}
+        # Claude signatures cannot cross into the Responses protocol. The semantic
+        # text and tool-call pairing remain usable after a model fallback.
+        if extensions.get('protocol') == 'anthropic':
+            extensions = {}
         if (extensions.get('protocol') == 'responses' and extensions.get('snapshot_digest')
                 == _message_digest(self) and 'output' in extensions):
             return deepcopy(extensions['output'])
@@ -168,10 +172,19 @@ class MessageIR:
         media = sum(block.kind in ('image', 'file') for block in self.content)
         if not self.string_content:
             message['content'] = [block.to_chat() for block in self.content if block.kind not in ('image', 'file')]
-        message.pop(_PROVIDER_ITEMS, None)
+        continuation = message.pop(_PROVIDER_ITEMS, {})
+        native_cost = 0
+        if continuation.get('protocol') == 'anthropic':
+            observed = continuation.get('output_tokens')
+            observed = observed if type(observed) is int and observed >= 0 else 0
+            thinking = ''.join(block.get('thinking', '') for block in continuation.get('content', [])
+                               if block.get('type') == 'thinking')
+            # Total output usage includes visible output too: a conservative bound,
+            # rather than treating signed/redacted continuation as free context.
+            native_cost = max(observed, text_estimator(thinking))
         estimator = message_estimator or (
             lambda value: text_estimator(json.dumps(value, ensure_ascii=False, default=str)))
-        return estimator(message) + 1536 * media
+        return estimator(message) + 1536 * media + native_cost
 
 
 @dataclass(frozen=True)
