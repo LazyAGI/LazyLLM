@@ -15,6 +15,21 @@ from lazyllm.module.llms.onlinemodule.supplier.openai_responses import OpenAIRes
 from lazyllm.tools.writer.tools.base import WriterToolBase
 
 
+class RetainedMessageFormatter(FunctionCallFormatter):
+    def __init__(self, owned):
+        self.owned = owned
+
+    def format(self, message):
+        return self.owned
+
+
+class BusinessValueFormatter(FunctionCallFormatter):
+    output_kind = 'value'
+
+    def format(self, message):
+        return json.loads(message['content'])
+
+
 @pytest.fixture
 def model_response(monkeypatch, model_call_session):
     def install(value):
@@ -71,7 +86,9 @@ def test_writer_strict_schema_accepts_clean_business_result(model_response, stre
 
 
 @pytest.mark.parametrize('stream', [False, True])
-def test_explicit_message_projection_preserves_replay_without_mutating_formatter_value(model_response, stream):
+@pytest.mark.parametrize('projection', ['callable', 'function_call_subclass'])
+def test_explicit_message_projection_preserves_replay_without_mutating_formatter_value(
+        model_response, stream, projection):
     model, output = model_response({'answer': 42})
     owned = {'role': 'assistant', 'content': '{"answer": 42}'}
 
@@ -79,12 +96,21 @@ def test_explicit_message_projection_preserves_replay_without_mutating_formatter
         return owned
 
     message_formatter.output_kind = 'message'
-    result = model.formatter(message_formatter)('question', stream_output=stream)
+
+    formatter = message_formatter if projection == 'callable' else RetainedMessageFormatter(owned)
+    result = model.formatter(formatter)('question', stream_output=stream)
     assert result['_lazyllm_provider_items']['output'] == output
     assert owned == {'role': 'assistant', 'content': '{"answer": 42}'}
 
 
-def test_invalid_message_projection_fails_explicitly(model_response):
+@pytest.mark.parametrize('stream', [False, True])
+def test_function_call_subclass_can_explicitly_project_a_business_value(model_response, stream):
+    model, _ = model_response({'answer': 42})
+    assert model.formatter(BusinessValueFormatter())('question', stream_output=stream) == {'answer': 42}
+
+
+@pytest.mark.parametrize('stream', [False, True])
+def test_invalid_message_projection_fails_explicitly(model_response, stream):
     model, _ = model_response({'answer': 42})
 
     def message_formatter(message):
@@ -92,7 +118,7 @@ def test_invalid_message_projection_fails_explicitly(model_response):
 
     message_formatter.output_kind = 'message'
     with pytest.raises(Exception, match='message.*dictionary'):
-        model.formatter(message_formatter)('question', stream_output=False)
+        model.formatter(message_formatter)('question', stream_output=stream)
 
 
 def test_function_call_formatter_share_preserves_protocol_state(model_response):

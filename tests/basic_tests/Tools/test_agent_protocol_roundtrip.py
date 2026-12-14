@@ -1,5 +1,6 @@
 '''Transport-level regressions for Agent protocol state across tool rounds.'''
 from copy import deepcopy
+from functools import wraps
 from io import BytesIO
 import json
 
@@ -21,6 +22,15 @@ def protocol_increment(value: int) -> int:
         int: Incremented integer.
     '''
     return value + 1
+
+
+def _recording_increment(calls):
+    @wraps(protocol_increment)
+    def wrapped(value: int) -> int:
+        calls.append(value)
+        return protocol_increment(value)
+
+    return wrapped
 
 
 def _tool_response(round_number):
@@ -92,15 +102,26 @@ def test_responses_agent_preserves_protocol_state_across_tool_rounds(monkeypatch
     monkeypatch.setattr(requests.Session, 'send', send)
     model = OpenAIResponsesChat(base_url='https://provider.test/v1/', model='gpt-5.6-sol',
                                 api_key='test-key', stream=stream)
-    agent = ReactAgent(llm=model, tools=[protocol_increment], max_retries=5,
+    executed_values = []
+    agent = ReactAgent(llm=model, tools=[_recording_increment(executed_values)], max_retries=5,
                        stream=stream, enable_builtin_tools=False)
     queue = lazyllm.FileSystemQueue()
     queue.clear()
     try:
         assert agent('Increment 1 twice using the tool.') == 'Final result: 3.'
+        assert executed_values == [1, 2]
         assert len(requests_sent) == 3
         for round_index in (1, 2):
             items = requests_sent[round_index]['input']
+            # Check the entire protocol sequence, not only the first matching slice:
+            # duplicate native items, duplicate tool results and reordered rounds all fail.
+            expected_order = []
+            for previous in range(round_index):
+                expected_order.extend((item['type'], item['id'], item.get('call_id'))
+                                      for item in outputs[previous]['output'])
+                expected_order.append(('function_call_output', None, f'call_{previous + 1}'))
+            assert [(item.get('type'), item.get('id'), item.get('call_id')) for item in items
+                    if item.get('type') or item.get('role') == 'assistant'] == expected_order
             # Every completed round must retain the complete native output, in order,
             # followed by the matching result. No wire request contains the internal wrapper.
             for previous in range(round_index):
@@ -182,15 +203,24 @@ def test_chat_agent_preserves_reasoning_and_tool_history(monkeypatch, model_call
 
     monkeypatch.setattr(requests.Session, 'send', send)
     model = OpenAIChat(base_url='https://provider.test/v1/', model='test', api_key='test-key', stream=stream)
-    agent = ReactAgent(llm=model, tools=[protocol_increment], max_retries=5,
+    executed_values = []
+    agent = ReactAgent(llm=model, tools=[_recording_increment(executed_values)], max_retries=5,
                        stream=stream, enable_builtin_tools=False)
     queue = lazyllm.FileSystemQueue()
     queue.clear()
     try:
         assert agent('Increment 1 twice using the tool.') == 'Final result: 3.'
+        assert executed_values == [1, 2]
         assert len(requests_sent) == 3
         for round_index in (1, 2):
             history = requests_sent[round_index]['messages']
+            expected_order = []
+            for previous in range(round_index):
+                call_id = f'call_{previous + 1}'
+                expected_order.extend([('assistant', (call_id,), None), ('tool', (), call_id)])
+            assert [(message['role'], tuple(call['id'] for call in message.get('tool_calls') or []),
+                     message.get('tool_call_id')) for message in history
+                    if message.get('role') in ('assistant', 'tool')] == expected_order
             for previous in range(round_index):
                 start = next(i for i, message in enumerate(history)
                              if message.get('tool_calls', [{}])[0].get('id') == f'call_{previous + 1}')

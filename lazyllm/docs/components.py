@@ -2677,6 +2677,7 @@ add_chinese_doc('formatter.formatterbase.FunctionCallFormatter', '''\
 与基础格式化器不同：基础格式化器会把 assistant 消息折叠为纯文本，从而丢弃 ``tool_calls`` 与 ``reasoning_content``。任何会产生 ``tool_calls`` 的模型都必须配置本格式化器，以便可以按 provider 兼容的方式回放多轮历史（例如 DeepSeek 在工具调用请求中，要求上一轮 assistant 消息保留 ``reasoning_content``，否则会拒绝请求）。当模型携带 ``tool_calls`` 却仍命中基础格式化器时，框架会输出 warning 日志，提示切换到本格式化器。
 
 该格式化器声明 ``output_kind = 'message'``，因此在线模型返回时还会附加原生协议续接信息。
+子类默认继承消息契约；若子类改为返回业务值，须显式覆盖 ``output_kind = 'value'``。
 
 主要用于 FunctionCall 等工具调用相关的功能模块。
 
@@ -2696,6 +2697,7 @@ This formatter is specifically designed for handling model outputs in function c
 Unlike the base formatter, which collapses an assistant message to plain text and therefore drops ``tool_calls`` and ``reasoning_content``, this keeps those structured fields. Any model that produces ``tool_calls`` must be configured with this formatter so that a provider-compatible multi-turn history can be replayed (e.g. DeepSeek rejects a tool-calling request whose previous assistant turn omits ``reasoning_content``). When a message carrying ``tool_calls`` still hits the base formatter, the framework emits a warning log suggesting that this formatter be used instead.
 
 This formatter declares ``output_kind = 'message'``, so online model results also carry native protocol continuation state.
+Subclasses inherit the message contract; a subclass returning business values must override ``output_kind = 'value'``.
 
 Primarily used in function calling-related modules such as FunctionCall.
 

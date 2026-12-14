@@ -69,11 +69,40 @@ class ClaudeChat(OnlineChatModuleBase):
     def _output_token_key(self, data):
         return 'max_tokens'
 
+    def _format_vl_chat_image_url(self, image_url, mime):
+        source = ({'type': 'url', 'url': image_url} if image_url.startswith(('http://', 'https://')) else
+                  {'type': 'base64', 'media_type': mime, 'data': image_url})
+        return [{'type': 'image', 'source': source}]
+
+    def _normalize_message_images(self, message):
+        content = message.get('content')
+        if not isinstance(content, list):
+            return message
+        blocks = []
+        for block in content:
+            if not isinstance(block, dict) or block.get('type') != 'image_url':
+                blocks.append(block)
+                continue
+            image = block.get('image_url')
+            url = image.get('url') if isinstance(image, dict) else None
+            if isinstance(url, str) and url.startswith(('http://', 'https://')):
+                blocks.extend(self._format_vl_chat_image_url(url, None))
+                continue
+            if isinstance(url, str):
+                metadata, separator, data = url.partition(',')
+                if separator and data and metadata.startswith('data:image/') and metadata.endswith(';base64'):
+                    blocks.extend(self._format_vl_chat_image_url(data, metadata[5:-7]))
+                    continue
+            raise ValueError('Claude image_url content must contain an HTTP URL or a base64 image data URL')
+        return {**message, 'content': blocks}
+
     def _prepare_request_data(self, data: Dict[str, Any]) -> Dict[str, Any]:
         data = dict(data)
         data.setdefault('max_tokens', self._DEFAULT_MAX_TOKENS)
         if data.get('tools'):
             data['tools'] = self._convert_tools(data['tools'])
+        if data.get('messages'):
+            data['messages'] = [self._normalize_message_images(message) for message in data['messages']]
         return data
 
     def _convert_msg_format(self, msg: Dict[str, Any]):
