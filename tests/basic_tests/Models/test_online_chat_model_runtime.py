@@ -1152,10 +1152,9 @@ def test_claude_replays_signed_blocks_only_with_matching_request_prefix(monkeypa
     if change == 'question': history[-2]['content'] = 'Edited question'
     if change == 'answer': answer['content'] = 'Edited answer'
     if change == 'arguments': answer['tool_calls'][0]['function']['arguments'] = '{"path":"b"}'
-    if change == 'model': kwargs['model'] = 'other-claude'
-    if change == 'endpoint': kwargs['url'] = 'https://another.test/v1/'
-    if change == 'policy': kwargs['_continuation_context'] = 'policy-2'
-    if change == 'tools': kwargs['tools'] = []
+    overrides = {'model': {'model': 'other-claude'}, 'endpoint': {'url': 'https://another.test/v1/'},
+                 'policy': {'_continuation_context': 'policy-2'}, 'tools': {'tools': []}}
+    kwargs.update(overrides.get(change, {}))
     if change == 'system': model.prompt('Changed instruction')
     if change == 'native': answer['_lazyllm_provider_items']['content'][0]['signature'] = 'modified'
     result = {'role': 'tool', 'tool_call_id': 'a', 'content': 'File'}
