@@ -498,6 +498,9 @@ MODEL_MAPPING = {
     'doubao-embedding-vision-250615': 'cross_modal_embed',
     'doubao-embedding-vision-250328': 'cross_modal_embed',
 
+    # ===== MiniMax =====
+    'minimax-m4': 'vlm',
+
     # ===== DeepSeek =====
     'deepseek-chat': 'llm',
     'deepseek-reasoner': 'llm',
