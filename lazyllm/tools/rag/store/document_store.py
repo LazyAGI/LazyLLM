@@ -23,6 +23,7 @@ from ..similarity import registered_similarities
 
 
 class _DocumentStore(object):
+    _SLICE_KEY = '_lazyllm_slice_v1'
     _COLLECTION_NAME_PATTERN = re.compile(r'[^a-z0-9_]+')
     _COLLECTION_NAME_MAX_LEN = 255
 
@@ -331,10 +332,10 @@ class _DocumentStore(object):
                   numbers: Optional[Set] = None, sort_by_number: bool = False,
                   include_null: bool = False, **kwargs) -> Union[List[DocNode], Tuple[List[DocNode], int]]:
         try:
-            result = self.get_segments(uids=uids, doc_ids=doc_ids, group=group,
-                                       kb_id=kb_id, numbers=numbers, limit=limit,
-                                       offset=offset, return_total=return_total,
-                                       sort_by_number=sort_by_number, include_null=include_null, **kwargs)
+            result = self._get_segments(uids=uids, doc_ids=doc_ids, group=group,
+                                        kb_id=kb_id, numbers=numbers, limit=limit,
+                                        offset=offset, return_total=return_total,
+                                        sort_by_number=sort_by_number, include_null=include_null, **kwargs)
             if return_total:
                 segments, total = result
                 nodes = [self._deserialize_node(segment) for segment in segments]
@@ -351,6 +352,17 @@ class _DocumentStore(object):
                      limit: Optional[int] = None, offset: int = 0, return_total: bool = False,
                      numbers: Optional[Set] = None, sort_by_number: bool = False,
                      include_null: bool = False, **kwargs) -> Union[List[dict], Tuple[List[dict], int]]:
+        result = self._get_segments(uids, doc_ids, group, kb_id, limit, offset, return_total, numbers,
+                                    sort_by_number, include_null, **kwargs)
+        rows = result[0] if return_total else result
+        visible = [self._unpack_slice(row)[0] for row in rows]
+        return (visible, result[1]) if return_total else visible
+
+    def _get_segments(self, uids: Optional[List[str]] = None, doc_ids: Optional[Set] = None,
+                      group: Optional[str] = None, kb_id: Optional[str] = None,
+                      limit: Optional[int] = None, offset: int = 0, return_total: bool = False,
+                      numbers: Optional[Set] = None, sort_by_number: bool = False,
+                      include_null: bool = False, **kwargs) -> Union[List[dict], Tuple[List[dict], int]]:
         # get a set of segments by uids
         # get the segments of the whole file -- doc ids only
         # get the segments of a certain group for one file -- doc ids and group (kb_id is optional)
@@ -402,7 +414,7 @@ class _DocumentStore(object):
 
     def update_doc_meta(self, doc_id: str, metadata: dict, kb_id: str = None) -> None:
         kb_id = metadata.get(RAG_KB_ID, None) if kb_id is None else kb_id
-        segments = self.get_segments(doc_ids=[doc_id], kb_id=kb_id, return_total=False)
+        segments = self._get_segments(doc_ids=[doc_id], kb_id=kb_id, return_total=False)
         if not segments:
             LOG.warning(f'[_DocumentStore] No segments found for doc_id: {doc_id} in dataset: {kb_id}')
             return
@@ -500,12 +512,13 @@ class _DocumentStore(object):
                        phrase=True, sort_by='score', size=10, file_name=None):
         self._seg_init()
         store = getattr(self._impl, 'segment_store', self._impl)
-        return store.keyword_search(
+        rows = store.keyword_search(
             collection_name=self._gen_collection_name(group),
             keyword=keyword, doc_id=doc_id, kb_id=kb_id,
             phrase=phrase, sort_by=sort_by, size=size,
             file_name=file_name,
         )
+        return [self._unpack_slice(row)[0] for row in rows]
 
     def _validate_query_params(self, group_name: str, similarity: str,
                                embed_keys: Optional[List[str]] = None, **kwargs):
@@ -581,13 +594,42 @@ class _DocumentStore(object):
             segment.type = SegmentType.RICH.value
             segment.content = node._serialize_nodes()
         res = segment.model_dump()
+        # Keep recovery state separate from text, transform metadata and
+        # model input. Older readers already understand the exclusion lists.
+        marker = getattr(node, '_slice_marker', None)
+        if marker is not None:
+            res['meta'][self._SLICE_KEY] = marker
+            for field in ('excluded_embed_metadata_keys', 'excluded_llm_metadata_keys'):
+                if self._SLICE_KEY not in res[field]:
+                    res[field].append(self._SLICE_KEY)
         # For speed up, add embedding after serialization
         if node.embedding:
             res['embedding'] = {k: v for k, v in node.embedding.items()}
         return res
 
+    def _unpack_slice(self, data):
+        metadata = data.get('meta') or {}
+        if self._SLICE_KEY not in metadata:
+            return data, None
+        embed = data.get('excluded_embed_metadata_keys') or []
+        llm = data.get('excluded_llm_metadata_keys') or []
+        if self._SLICE_KEY not in embed or self._SLICE_KEY not in llm:
+            # Keyword search can project only the metadata, without exclusions.
+            value = metadata[self._SLICE_KEY]
+            if not (isinstance(value, list) and len(value) == 3 and isinstance(value[2], str)
+                    and re.fullmatch('[0-9a-f]{64}', value[2])):
+                return data, None
+        clean = dict(data, meta=dict(metadata))
+        marker = clean['meta'].pop(self._SLICE_KEY)
+        if self._SLICE_KEY in embed:
+            clean['excluded_embed_metadata_keys'] = [k for k in embed if k != self._SLICE_KEY]
+        if self._SLICE_KEY in llm:
+            clean['excluded_llm_metadata_keys'] = [k for k in llm if k != self._SLICE_KEY]
+        return clean, marker
+
     def _deserialize_node(self, data: dict, score: Optional[float] = None) -> DocNode:
         segment_type = data.get('type', SegmentType.TEXT.value)
+        data, marker = self._unpack_slice(data)
         common_parm = {
             'uid': data['uid'],
             'group': data['group'],
@@ -608,6 +650,7 @@ class _DocumentStore(object):
             node = RichDocNode(**common_parm, nodes=RichDocNode._deserialize_nodes(data.get('content', '')))
         else:
             node = DocNode(**common_parm, content=data.get('content', ''))
+        node._slice_marker = marker
         node.excluded_embed_metadata_keys = data.get('excluded_embed_metadata_keys', [])
         node.excluded_llm_metadata_keys = data.get('excluded_llm_metadata_keys', [])
         node._copy_source = data.get('copy_source', None)

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import time
 import traceback
 from typing import Any, Dict, List, Optional
@@ -18,6 +19,10 @@ from ..store.utils import fibonacci_backoff
 from ..transform import AdaptiveTransform, make_transform
 from ..utils import gen_docid
 from ..doc_to_db import SchemaExtractor
+
+
+class _IncompatibleSlices(RuntimeError):
+    pass
 
 
 class _NodeGroupDependencyGraph:
@@ -68,6 +73,8 @@ class _NodeGroupDependencyGraph:
         raise AssertionError(f'No path found from {start} to {end}, the dependency graph is not valid')
 
 class _Processor:
+    _MAX_MERGED_CHILDREN = 32
+
     def __init__(self, store: _DocumentStore, schema_extractors: Optional[Dict[str, SchemaExtractor]] = None,
                  max_workers: int = 4):
         self._store = store
@@ -346,6 +353,61 @@ class _Processor:
                                                   p_name=group_name, node_groups=node_groups,
                                                   skip_ng_ids=skip_ng_ids)
 
+    @staticmethod
+    def _mark_slices(children, signature):
+        if not children:
+            return
+        for child in children:
+            child._slice_marker = None
+        if (len(children) < 2 or any(type(c) is not DocNode or c.is_null_node
+                                     or _DocumentStore._SLICE_KEY in c.metadata for c in children)):
+            return
+        digest = hashlib.sha256(str(signature).encode())
+        for child in children:
+            digest.update(json.dumps([child.text, child.metadata.get('page'), child.metadata.get('bbox')],
+                                     ensure_ascii=False, default=str).encode())
+        fingerprint = digest.hexdigest()
+        for slot, child in enumerate(children):
+            child._slice_marker = [slot, len(children), fingerprint]
+
+    @staticmethod
+    def _incomplete_slices(existing):
+        siblings = [c for c in existing if not c.is_null_node]
+        markers = [getattr(c, '_slice_marker', None) for c in siblings]
+        if all(marker is None for marker in markers):
+            return {}
+        slots = {}
+        for child, marker in zip(siblings, markers):
+            if (not isinstance(marker, list) or len(marker) != 3 or marker[1:] != markers[0][1:]
+                    or type(marker[0]) is not int or type(marker[1]) is not int or marker[1] < 2
+                    or not 0 <= marker[0] < marker[1] or marker[0] in slots):
+                raise _IncompatibleSlices('incompatible stored slices, rebuild required')
+            slots[marker[0]] = child
+        return slots if len(slots) < markers[0][1] else {}
+
+    def _write_child_batch(self, batch, group_name, skip_embed, nodes, errors, persisted=False):
+        if not batch:
+            return
+        children = [child for _, siblings in batch for child in siblings]
+        try:
+            self._store.update_nodes(
+                children,
+                skip_embed_groups=(skip_embed | {group_name}) if children[0].is_null_node else (skip_embed or None),
+            )
+        except Exception as exc:
+            persisted = persisted or getattr(exc, '_lazyllm_segments_persisted', False)
+            if len(batch) > 1:
+                # Reuse the same numbered nodes and UIDs even after a partial upsert.
+                LOG.warning(f'Retrying failed group {group_name!r} write by parent ({len(batch)} parents)')
+                for entry in batch:
+                    self._write_child_batch([entry], group_name, skip_embed, nodes, errors, persisted)
+                return
+            LOG.error(f'Failed to write node group {group_name!r} for parent {batch[0][0]!r}: {exc}')
+            errors.append(exc)
+            if not persisted:
+                return
+        nodes.extend(node for node in children if not node.is_null_node)
+
     def _create_nodes_impl(self, p_nodes, group_name, node_groups: Dict[str, Dict],  # noqa: C901
                            ref_path=None, skip_ng_ids: Optional[set] = None,
                            skip_embedding: bool = False, only_missing: bool = False):
@@ -370,25 +432,45 @@ class _Processor:
         nodes, errors = [], []
         doc_group_number = {}
         signature = ng_cfg.get('signature', '')
+        batch, batch_scope, batch_size = [], None, 0
+
+        def flush():
+            nonlocal batch_size
+            if batch:
+                self._write_child_batch(batch, group_name, skip_embed, nodes, errors)
+                batch.clear()
+                batch_size = 0
+
         for parent in p_nodes:
-            children = []
             try:
+                scope = (parent.global_metadata.get(RAG_KB_ID, DEFAULT_KB_ID), parent.global_metadata.get(RAG_DOC_ID))
+                if scope != batch_scope:
+                    flush()
+                    batch_scope = scope
+                partial = {}
                 if only_missing:
                     existing = self._store.get_nodes(
                         group=group_name, kb_id=kb_id, doc_ids=doc_ids,
                         parent=[parent.uid], include_null=True)
-                    if any((not child.is_null_node or child.metadata.get('_transform_signature') == signature)
-                           for child in existing):
+                    partial = self._incomplete_slices(existing)
+                    if not partial and any(
+                        not child.is_null_node or child.metadata.get('_transform_signature') == signature
+                        for child in existing
+                    ):
                         nodes.extend(child for child in existing if not child.is_null_node)
                         continue
                 if ref_path:
                     ref_nodes = [node for node in transform._get_ref_nodes(parent, ref_path)
                                  if not node.is_null_node]
                     if not ref_nodes:
+                        if partial:
+                            raise _IncompatibleSlices('incompatible slice references, rebuild required')
                         continue
                     stored_refs = self._store.get_nodes(
                         uids=[node.uid for node in ref_nodes], group=ref_path[-1], kb_id=kb_id)
                     if len({node.uid for node in stored_refs}) != len({node.uid for node in ref_nodes}):
+                        if partial:
+                            raise _IncompatibleSlices('incompatible slice references, rebuild required')
                         continue
                 # A durable group may have been deleted for rebuild, while the
                 # loaded parent still carries its old in-memory children. The
@@ -396,6 +478,14 @@ class _Processor:
                 with parent._lock:
                     parent.children.pop(group_name, None)
                 children = transform.batch_forward([parent], group_name, ref_path=ref_path)
+                self._mark_slices(children, signature)
+                if partial:
+                    for slot, stored in partial.items():
+                        if (not children or slot >= len(children)
+                                or children[slot]._slice_marker != stored._slice_marker
+                                or children[slot].text != stored.text):
+                            raise _IncompatibleSlices('incompatible slice replay, rebuild required')
+                    children = [child for slot, child in enumerate(children) if slot not in partial]
                 if not children:
                     digest = hashlib.sha1(
                         f'{kb_id}:{parent.uid}:{group_name}:{signature}:null'.encode()).hexdigest()
@@ -404,16 +494,23 @@ class _Processor:
                         metadata={NULL_NODE_META_KEY: True, '_transform_signature': signature},
                         global_metadata=dict(parent.global_metadata),
                     )]
-                self._store.update_nodes(
-                    self._set_nodes_number(children, doc_group_number),
-                    skip_embed_groups=(skip_embed | {group_name}) if children[0].is_null_node else (skip_embed or None),
-                )
-                nodes.extend(node for node in children if not node.is_null_node)
+                self._set_nodes_number(children, doc_group_number)
+            except _IncompatibleSlices:
+                raise
             except Exception as exc:
-                if getattr(exc, '_lazyllm_segments_persisted', False):
-                    nodes.extend(node for node in children if not node.is_null_node)
+                flush()
                 LOG.error(f'Failed to create node group {group_name!r} for parent {parent.uid!r}: {exc}')
                 errors.append(exc)
+                continue
+            # Keep read-after-write paths immediate and never split one parent's children.
+            immediate = only_missing or ref_path or not all(scope) or children[0].is_null_node
+            if immediate or batch_size + len(children) > self._MAX_MERGED_CHILDREN:
+                flush()
+            batch.append((parent.uid, children))
+            batch_size += len(children)
+            if immediate or batch_size >= self._MAX_MERGED_CHILDREN:
+                flush()
+        flush()
         if errors:
             errors[0]._lazyllm_successful_nodes = nodes
             raise errors[0]
@@ -454,9 +551,13 @@ class _Processor:
         ref_path = graph.get_shortest_path(parent_group, ref) if ref else []
         error = None
         try:
+            # New slices have temporary numbers until the sibling order is
+            # restored. Embed the final text only in the indexed step below.
             self._create_nodes_impl(
                 parents, group_name, node_groups, ref_path=ref_path,
-                skip_embedding=processing_level == 'chunked', only_missing=True)
+                skip_embedding=True, only_missing=True)
+        except _IncompatibleSlices:
+            raise
         except Exception as exc:
             error = exc
         self._renumber_group_by_tree(group_name, parent_group, doc_ids, kb_id)
@@ -465,6 +566,9 @@ class _Processor:
             if error:
                 raise error
             return
+        self._finish_missing_group(current, group_name, node_groups, doc_ids, kb_id, processing_level, error)
+
+    def _finish_missing_group(self, current, group_name, node_groups, doc_ids, kb_id, processing_level, error):
         if processing_level == 'indexed':
             try:
                 self._store.update_nodes(current)
@@ -500,7 +604,12 @@ class _Processor:
         for doc_id in doc_ids:
             doc_children = [c for c in children if c.global_metadata.get(RAG_DOC_ID) == doc_id]
             order = parent_order.get(doc_id, {})
-            doc_children.sort(key=lambda c: (order.get(parent_uid(c), len(order)), c.number, c.uid))
+
+            def sort_key(child, order=order):
+                marker = getattr(child, '_slice_marker', None)
+                return order.get(parent_uid(child), len(order)), marker[0] if marker else child.number, child.uid
+
+            doc_children.sort(key=sort_key)
             number = 1
             for child in doc_children:
                 expected = 0 if child.is_null_node else number
