@@ -152,6 +152,8 @@ class WordTableFilter:
 
 注册示例如下：
 ```python
+from typing import List
+
 # 导入注册器
 from lazyllm.tools.data import data_register
 
