@@ -151,6 +151,8 @@ The framework provides the registrar `data_register` for registering operators. 
 
 Registration examples are as follows:
 ```python
+from typing import List
+
 # Import registrar
 from lazyllm.tools.data import data_register
 
