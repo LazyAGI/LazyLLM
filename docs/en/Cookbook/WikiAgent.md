@@ -196,6 +196,8 @@ if __name__ == '__main__':
 <summary>Click to expand full code</summary>
 
 ```python
+from typing import Any, Dict
+
 from thirdparty import httpx
 from lazyllm import WebModule
 from lazyllm.tools import fc_register
