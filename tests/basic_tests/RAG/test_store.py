@@ -9,7 +9,7 @@ import unittest
 import copy
 import lazyllm
 from lazyllm.tools.rag.store import (MapStore, ChromaStore, MilvusStore, OceanBaseStore,
-                                     SenseCoreStore, BUILDIN_GLOBAL_META_DESC, HybridStore,
+                                     SenseCoreStore, BUILDIN_GLOBAL_META_DESC, HybridStore, QdrantStore,
                                      OpenSearchStore, ElasticSearchStore)
 from lazyllm.tools.rag.data_type import DataType
 from lazyllm.tools.rag.global_metadata import RAG_DOC_ID, RAG_KB_ID
@@ -433,6 +433,23 @@ class TestMilvusStorePickle(unittest.TestCase):
         # Runtime-only resources are not carried over; connect() rebuilds them on next use.
         self.assertNotIn('_ddl_lock', restored.__dict__)
         self.assertNotIn('_client_pool', restored.__dict__)
+
+
+class TestQdrantStoreFilter(unittest.TestCase):
+    def test_float_candidates_of_different_fields_are_anded(self):
+        from qdrant_client import QdrantClient
+        store = QdrantStore(uri='http://localhost:6333')
+        store.connect(embed_dims={'vec_dense': 3}, embed_datatypes={'vec_dense': DataType.FLOAT_VECTOR},
+                      global_metadata_desc={'a': DocField(data_type=DataType.FLOAT),
+                                            'b': DocField(data_type=DataType.FLOAT)})
+        # Swap in an in-memory client so the filter runs against real Qdrant matching
+        store._client = QdrantClient(':memory:')
+        rows = [{'uid': uid, 'embedding': {'vec_dense': [0.1, 0.2, 0.3]}, 'global_meta': {'a': a, 'b': b}}
+                for uid, a, b in (('both', 1.0, 1.0), ('only_a', 1.0, 9.0), ('only_b', 9.0, 1.0))]
+        self.assertTrue(store.upsert('col', rows))
+
+        res = store.get('col', {'a': [1.0, 2.0], 'b': [1.0, 2.0]})
+        self.assertEqual([r['uid'] for r in res], ['both'])
 
 
 @pytest.mark.skip_on_win

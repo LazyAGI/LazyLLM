@@ -345,7 +345,7 @@ class QdrantStore(EmbedResolveMixin, LazyLLMStoreBase):
     def _build_filter(self, filters):
         if not filters:
             return None
-        must, should = [], []
+        must = []
         for name, candidates in filters.items():
             desc = self._global_metadata_desc.get(name)
             if not desc:
@@ -361,13 +361,12 @@ class QdrantStore(EmbedResolveMixin, LazyLLMStoreBase):
                 conds = [qdrant_client.models.FieldCondition(
                     key=key, range=qdrant_client.models.Range(gte=float(v), lte=float(v)))
                     for v in candidates]
-                (should if len(conds) > 1 else must).extend(conds)
+                # A shared top-level `should` would OR candidates across fields, so nest each field's group
+                must.append(conds[0] if len(conds) == 1 else qdrant_client.models.Filter(should=conds))
             elif desc.data_type == DataType.ARRAY or len(candidates) > 1:
                 must.append(qdrant_client.models.FieldCondition(
                     key=key, match=qdrant_client.models.MatchAny(any=list(candidates))))
             else:
                 must.append(qdrant_client.models.FieldCondition(
                     key=key, match=qdrant_client.models.MatchValue(value=candidates[0])))
-        if should:
-            return qdrant_client.models.Filter(must=must, should=should)
         return qdrant_client.models.Filter(must=must)
