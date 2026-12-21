@@ -269,17 +269,23 @@ jobs:
       - name: Install LazyLLM from PyPI
         run: |
           pip install -U pip setuptools wheel
-          sleep 180
-          FULL_TAG_NAME="${{ github.ref_name }}"
+          package="lazyllm==${GITHUB_REF_NAME#v}"
+          # PyPI's index can lag behind the wheel upload on individual runners.
+          for attempt in {1..11}; do
+            if pip install --no-cache-dir --no-deps --index-url "$PYPI_DOWNLOAD_URL" "$package"; then
+              break
+            fi
+            if [ "$attempt" -eq 11 ]; then
+              exit 1
+            fi
+            sleep 30
+          done
           if [ -n "${{ vars.PYPI_DOWNLOAD_URL }}" ]; then
-            pip install lazyllm==${FULL_TAG_NAME#v} \
-              --index-url ${{ vars.PYPI_DOWNLOAD_URL }} \
-              --no-deps
-            pip install lazyllm==${FULL_TAG_NAME#v} \
+            pip install "$package" \
               --extra-index-url https://pypi.org/simple \
               --no-build-isolation
           else
-            pip install lazyllm==${FULL_TAG_NAME#v}
+            pip install "$package"
           fi
 
       - name: Verify installation
