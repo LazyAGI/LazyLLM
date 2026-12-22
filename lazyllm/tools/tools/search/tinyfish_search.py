@@ -2,7 +2,7 @@ from lazyllm.tools.agent.toolsManager import fc_register
 from typing import Dict, Any, List, Optional
 from urllib.parse import urlparse
 
-from lazyllm.common import ApiKeyHeaderStrategy
+from lazyllm.common import ApiKeyHeaderStrategy, LOG
 from .base import SearchBase, _make_content_result, _make_result
 
 
@@ -59,18 +59,25 @@ class TinyFishSearch(SearchBase):
         return out[:max_results]
 
     def _fetch_content_result(self, item: Dict[str, Any]) -> Dict[str, Any]:
-        # TinyFish Fetch renders the page in a browser, so pages built with JavaScript come back with their text.
+        # TinyFish Fetch renders pages that need JavaScript in a browser, so they come back with their text.
         url = item.get('url') or item.get('link') or ''
         if not url:
             return super()._fetch_content_result(item)
+        # Fetch allows 1-110 seconds per URL; stop before the client timeout so its own error comes back.
+        url_timeout = min(110, max(1, self._timeout - 5))
+        body = {'urls': [url], 'format': 'markdown', 'per_url_timeout_ms': int(url_timeout * 1000)}
         try:
-            resp = self._request('POST', f'{self._fetch_url}/', json={'urls': [url], 'format': 'markdown'},
+            resp = self._request('POST', f'{self._fetch_url}/', json=body,
                                  headers={'X-TF-Client-Name': 'lazyllm'}, timeout=self._timeout)
-            pages = resp.json().get('results') or []
-        except Exception:
+            data = resp.json()
+            pages, errors = data.get('results') or [], data.get('errors') or []
+        except Exception as err:
+            LOG.warning(f'TinyFish Fetch failed, reading the page directly: {type(err).__name__}: {err}')
             return super()._fetch_content_result(item)
         content = (pages[0].get('text') or '') if pages and isinstance(pages[0], dict) else ''
         if not content:
+            reason = errors[0].get('error') if errors and isinstance(errors[0], dict) else 'no text returned'
+            LOG.warning(f'TinyFish Fetch could not read {url} ({reason}), reading the page directly')
             return super()._fetch_content_result(item)
         return _make_content_result(item, content, content_type='markdown')
 
