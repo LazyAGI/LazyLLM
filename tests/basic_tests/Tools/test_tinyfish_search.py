@@ -113,7 +113,7 @@ def test_tinyfish_get_content_falls_back_when_fetch_cannot_read_the_page(monkeyp
 
 def test_tinyfish_get_content_falls_back_when_the_fetch_request_fails(monkeypatch):
     provider = TinyFishSearch(api_key='test-key')
-    _capture(monkeypatch, provider, RuntimeError('boom'))
+    _capture(monkeypatch, provider, RuntimeError("Illegal header value b'test-key'"))
     monkeypatch.setattr(SearchBase, '_fetch_content_text', lambda self, item: 'plain text')
     warnings = _capture_warnings(monkeypatch)
 
@@ -121,7 +121,8 @@ def test_tinyfish_get_content_falls_back_when_the_fetch_request_fails(monkeypatc
 
     assert result['content'] == 'plain text'
     assert result['extra']['content_read']['content_type'] == 'webpage'
-    assert len(warnings) == 1 and 'RuntimeError: boom' in warnings[0]
+    assert len(warnings) == 1 and 'RuntimeError' in warnings[0]
+    assert 'test-key' not in warnings[0]
 
 
 @pytest.mark.parametrize(('timeout', 'expected_ms'), [(3, 1000), (60, 55000), (200, 110000)])

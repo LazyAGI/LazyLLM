@@ -72,7 +72,10 @@ class TinyFishSearch(SearchBase):
             data = resp.json()
             pages, errors = data.get('results') or [], data.get('errors') or []
         except Exception as err:
-            LOG.warning(f'TinyFish Fetch failed, reading the page directly: {type(err).__name__}: {err}')
+            # Only the type and status: some transport errors quote the request headers, which hold the key.
+            status = getattr(getattr(err, 'response', None), 'status_code', None)
+            detail = f'{type(err).__name__} {status}' if status else type(err).__name__
+            LOG.warning(f'TinyFish Fetch failed, reading the page directly: {detail}')
             return super()._fetch_content_result(item)
         content = (pages[0].get('text') or '') if pages and isinstance(pages[0], dict) else ''
         if not content:
