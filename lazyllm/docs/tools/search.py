@@ -129,7 +129,7 @@ Calls search(query, **kwargs) and returns the result. Arguments are passed throu
 add_chinese_doc('SearchBase.get_content', '''
 分段读取单条搜索结果的可获取文本，保留来源身份。默认每次最多返回 16384 字符。
 
-Tavily、Google、Bing、Bocha、Tencent、Google Books 获取 URL 页面的可读文本，不保证是论文或书籍全文；Wikipedia 获取词条；arXiv 和 Semantic Scholar 获取论文摘要，不是论文全文；Stack Overflow 获取问题及可获取的采纳答案，不是所有答案。
+Tavily、Google、Bing、Bocha、Tencent、Google Books 获取 URL 页面的可读文本，不保证是论文或书籍全文；Wikipedia 获取词条；TinyFish 通过 TinyFish Fetch 获取 Markdown 正文，需要 JavaScript 的页面会在浏览器中渲染，读取失败时回退为直接抓取页面；arXiv 和 Semantic Scholar 获取论文摘要，不是论文全文；Stack Overflow 获取问题及可获取的采纳答案，不是所有答案。
 
 Args:
     item (Dict[str, Any]): 搜索结果项。
@@ -143,7 +143,7 @@ Returns:
 add_english_doc('SearchBase.get_content', '''
 Read a page of available text for a search result, preserving source identity. Returns at most 16384 characters by default.
 
-Tavily, Google, Bing, Bocha, Tencent and Google Books read the linked webpage, not necessarily a full paper or book. Wikipedia reads an article. Arxiv and SemanticScholar read abstracts, not full papers. StackOverflow reads the question and available accepted answer, not all answers.
+Tavily, Google, Bing, Bocha, Tencent and Google Books read the linked webpage, not necessarily a full paper or book. TinyFish reads the linked page as markdown through TinyFish Fetch, which renders pages that need JavaScript, falling back to a direct page read if that fails. Wikipedia reads an article. Arxiv and SemanticScholar read abstracts, not full papers. StackOverflow reads the question and available accepted answer, not all answers.
 
 Args:
     item (Dict[str, Any]): Search result item.
@@ -1108,4 +1108,81 @@ add_example('KeenableSearch.search', '''
 from lazyllm.tools.tools import KeenableSearch
 keenable = KeenableSearch()
 res = keenable.search('LazyLLM', max_results=3)
+''')
+
+
+add_chinese_doc('TinyFishSearch', '''
+TinyFish Search API 封装（https://www.tinyfish.ai）。需要 API Key。
+
+- 搜索请求 GET https://api.search.tinyfish.ai，通过请求头 X-API-Key 鉴权。
+- get_content / get_contents 通过 TinyFish Fetch（POST https://api.fetch.tinyfish.ai）读取页面并返回 Markdown 正文，需要 JavaScript 的页面会在浏览器中渲染；Fetch 失败或无正文时记录警告日志，并回退为基类的直接抓取。
+- 未传 api_key 时从 dynamic_tool_auth 配置中按 source_name 读取（与 TavilySearch 相同）。没有 URL 的结果会被丢弃。
+
+Args:
+    api_key (str, optional): TinyFish API key，可在 https://agent.tinyfish.ai/api-keys 创建。
+    base_url (str): 搜索 API 根地址，默认 https://api.search.tinyfish.ai。
+    fetch_url (str): Fetch API 根地址，默认 https://api.fetch.tinyfish.ai。
+    timeout (int): 请求超时秒数，默认 30，对搜索和页面读取都生效；页面加载较慢时可调大。
+    source_name (str): 结果来源标识，默认 "tinyfish"。
+''')
+
+add_english_doc('TinyFishSearch', '''
+TinyFish Search API wrapper (https://www.tinyfish.ai). Requires an API key.
+
+- Searches send GET https://api.search.tinyfish.ai with the X-API-Key header.
+- get_content / get_contents read the page through TinyFish Fetch (POST https://api.fetch.tinyfish.ai), which returns markdown and renders pages that need JavaScript. If Fetch fails or returns no text, a warning is logged and the base class's direct page read is used instead.
+- Without api_key, the key is read from the dynamic_tool_auth config by source_name, as for TavilySearch. Results without a URL are dropped.
+
+Args:
+    api_key (str, optional): TinyFish API key, created at https://agent.tinyfish.ai/api-keys.
+    base_url (str): Search API base URL, default https://api.search.tinyfish.ai.
+    fetch_url (str): Fetch API base URL, default https://api.fetch.tinyfish.ai.
+    timeout (int): Request timeout in seconds, default 30, for both search and page reads. Raise it for slow pages.
+    source_name (str): Source identifier in results, default "tinyfish".
+''')
+
+add_example('TinyFishSearch', '''
+from lazyllm.tools.tools import TinyFishSearch
+tinyfish = TinyFishSearch(api_key='your-tinyfish-api-key')
+res = tinyfish('machine learning', max_results=5)
+''')
+
+add_chinese_doc('TinyFishSearch.search', f'''
+执行 TinyFish 网页搜索。
+
+{_GENERAL_SEARCH_GUIDANCE_ZH}
+
+Args:
+    query (str): 搜索关键词或自然语言问题。
+    max_results (int): 返回条数，取值范围 1–10，默认 10；超过 10 时按 10 处理。
+    include_domains (List[str], optional): 只返回这些域名的结果。
+    exclude_domains (List[str], optional): 排除这些域名的结果（服务端过滤后会在本地再过滤一次）。
+    location (str, optional): 国家代码，例如 "US"。
+    language (str, optional): 语言代码，例如 "en"。
+
+Returns:
+    List[Dict[str, Any]]: 统一格式的搜索结果列表，每条包含 title、url、snippet、source；有站点名或日期时放在 extra 中。
+''')
+
+add_english_doc('TinyFishSearch.search', f'''
+Execute TinyFish web search.
+
+{_GENERAL_SEARCH_GUIDANCE_EN}
+
+Args:
+    query (str): Search keywords or natural language question.
+    max_results (int): Number of results, 1-10, default 10. Values above 10 are capped at 10.
+    include_domains (List[str], optional): Only return results from these domains.
+    exclude_domains (List[str], optional): Exclude results from these domains (filtered again locally after the API).
+    location (str, optional): Country code, e.g. "US".
+    language (str, optional): Language code, e.g. "en".
+
+Returns:
+    List[Dict[str, Any]]: Unified search results, each with title, url, snippet and source; site name and date go in extra when present.
+''')
+
+add_example('TinyFishSearch.search', '''
+from lazyllm.tools.tools import TinyFishSearch
+tinyfish = TinyFishSearch(api_key='your-tinyfish-api-key')
+res = tinyfish.search('LazyLLM', max_results=3, include_domains=['github.com'])
 ''')
