@@ -11,6 +11,7 @@ from .search import (
     ArxivSearch,
     WikipediaSearch,
     SciverseSearch,
+    ContextSearch,
     TavilySearch,
     KeenableSearch,
 )
@@ -32,6 +33,7 @@ __all__ = [
     'ArxivSearch',
     'WikipediaSearch',
     'SciverseSearch',
+    'ContextSearch',
     'TavilySearch',
     'KeenableSearch',
     'Weather',

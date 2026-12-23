@@ -934,6 +934,65 @@ res = wiki('machine learning', limit=5)
 
 
 
+add_chinese_doc('ContextSearch', '''
+通过 Context.dev 搜索公开网页。不改变 LazyLLM 的默认搜索工具。
+
+请使用自己配置的 API 密钥。调用搜索接口会将 query 发送给 Context.dev，并可能消耗账户额度。
+此工具仅提供搜索。get_content 和 get_contents 只返回现有的搜索摘要作为回退，不会访问结果链接。
+
+Args:
+    api_key (str, optional): 单个 API 密钥，仅支持可见 ASCII 字符，不支持密钥列表。
+        省略时从 lazyllm.globals.config['dynamic_tool_auth'] 按 source_name 读取。
+    timeout (int): 请求超时秒数，默认 30。
+    source_name (str): 结果来源和动态凭据名称，默认 "context"。
+''')
+
+add_english_doc('ContextSearch', '''
+Search public web pages through Context.dev without changing LazyLLM's default search tool.
+
+Use your own configured API key. Search sends the query to Context.dev and may consume account credits.
+This is search only. get_content and get_contents fall back to the existing search snippets and never open result URLs.
+
+Args:
+    api_key (str, optional): One API key with visible ASCII characters only. Key lists are not supported.
+        If omitted, reads lazyllm.globals.config['dynamic_tool_auth'] by source_name.
+    timeout (int): Request timeout in seconds, default 30.
+    source_name (str): Result source and dynamic credential name, default "context".
+''')
+
+add_example('ContextSearch', '''
+from lazyllm.tools.tools import ContextSearch
+
+search = ContextSearch(api_key='<your_context_api_key>')
+results = search('LazyLLM agent framework', max_results=3)
+''')
+
+add_chinese_doc('ContextSearch.search', '''
+使用 Context.dev 搜索公开网页。
+
+Args:
+    query (str): 搜索关键词或自然语言问题，去掉首尾空白后须为 1 至 500 个字符。
+    max_results (int): 最多返回条数，范围 1 至 100，默认 10。
+
+Returns:
+    List[Dict[str, Any]]: 按服务返回顺序排列的结果，包含 title、url、snippet 和 source。
+    snippet 最多 700 个字符，截断时 extra.truncated 为 True；如有发布日期，记录在 extra.published_at 中。
+''')
+
+add_english_doc('ContextSearch.search', '''
+Search public web pages with Context.dev.
+
+Args:
+    query (str): Search keywords or a natural-language question, 1 to 500 characters after trimming whitespace.
+    max_results (int): Maximum number of results, from 1 to 100, default 10.
+
+Returns:
+    List[Dict[str, Any]]: Results in provider order with title, url, snippet and source.
+    Snippets are capped at 700 characters with extra.truncated set when shortened.
+    The publication date is available as extra.published_at when provided.
+''')
+
+
 add_chinese_doc('TavilySearch', '''
 Tavily Search API 封装，专为 AI Agent 优化的搜索引擎，聚合多源结果并支持深度搜索。
 
