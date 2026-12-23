@@ -9,6 +9,7 @@ from .google_books_search import GoogleBooksSearch
 from .arxiv_search import ArxivSearch
 from .wikipedia_search import WikipediaSearch
 from .sciverse_search import SciverseSearch
+from .context_search import ContextSearch
 from .tavily_search import TavilySearch
 from .keenable_search import KeenableSearch
 
@@ -24,6 +25,7 @@ __all__ = [
     'ArxivSearch',
     'WikipediaSearch',
     'SciverseSearch',
+    'ContextSearch',
     'TavilySearch',
     'KeenableSearch',
 ]
