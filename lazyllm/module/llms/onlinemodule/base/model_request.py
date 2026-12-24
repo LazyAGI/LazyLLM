@@ -2,8 +2,10 @@ import asyncio
 import json
 import mimetypes
 import re
+import socket
 import time
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
@@ -11,14 +13,22 @@ import requests
 
 from lazyllm.common import HandledException
 from ....module import ModuleExecutionError
+from .protocol_ir import RequestIR
+
+
+class _ModelCallDeadlineExceeded(ModuleExecutionError):
+    pass
 
 
 @dataclass(frozen=True)
 class ModelCallControl:
     cancel_check: Optional[Callable[[], bool]] = field(default=None, repr=False)
     request_check: Optional[Callable] = field(default=None, repr=False)
+    deadline: Optional[float] = None
 
     def check(self):
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise _ModelCallDeadlineExceeded('Model call deadline exceeded.')
         if self.cancel_check is not None:
             try:
                 cancelled = self.cancel_check()
@@ -72,6 +82,7 @@ class ModelRequest:
     _json: str = field(repr=False)
     model_type: str
     requires_vision: bool = False
+    _semantic: Optional[RequestIR] = field(default=None, repr=False)
     is_estimate: bool = field(default=True, init=False)
 
     @property
@@ -79,12 +90,11 @@ class ModelRequest:
         return json.loads(self._json)
 
     def estimate_tokens(self, text_estimator, message_estimator=None):
-        data = self.payload
-        messages = data.pop('messages', [])
-        estimate_message = message_estimator or (
-            lambda message: text_estimator(json.dumps(message, ensure_ascii=False)))
-        return text_estimator(json.dumps({**data, 'messages': []}, ensure_ascii=False)) + sum(
-            estimate_message(message) + 4 for message in messages)
+        return self.ir.estimate_tokens(text_estimator, message_estimator)
+
+    @property
+    def ir(self):
+        return deepcopy(self._semantic) if self._semantic is not None else RequestIR.from_payload(self.payload)
 
 
 def response_chunks(response, control):
@@ -135,17 +145,100 @@ def response_frames(response, stream, control):
         yield pending
 
 
+class _ControlledReadSocket:
+    def __init__(self, sock, control):
+        self._sock, self._control = sock, control
+
+    def __getattr__(self, name):
+        return getattr(self._sock, name)
+
+    def recv_into(self, *args, **kwargs):
+        timeout = self._sock.gettimeout()
+        expires = None if timeout is None else time.monotonic() + timeout
+        try:
+            while True:
+                self._control.check()
+                remaining = None if expires is None else expires - time.monotonic()
+                if remaining is not None and remaining <= 0:
+                    raise socket.timeout('timed out')
+                interval = 0.05 if remaining is None else min(0.05, remaining)
+                if self._control.deadline is not None:
+                    interval = min(interval, max(0, self._control.deadline - time.monotonic()))
+                self._sock.settimeout(interval)
+                try:
+                    return self._sock.recv_into(*args, **kwargs)
+                except socket.timeout:
+                    # Poll below SocketIO: allowing the poll timeout to escape
+                    # would poison its buffered reader and lose partial headers.
+                    self._control.check()
+                    if expires is not None and time.monotonic() >= expires:
+                        raise
+        finally:
+            self._sock.settimeout(timeout)
+
+
+class _ControlledHTTPAdapter(requests.adapters.HTTPAdapter):
+    def __init__(self, control):
+        self._control = control
+        self._connection_classes = {}
+        super().__init__()
+
+    def _controlled_pool(self, pool):
+        base = pool.ConnectionCls
+        if base not in self._connection_classes.values():
+            if base not in self._connection_classes:
+                control = self._control
+
+                class ControlledResponse(base.response_class):
+                    def __init__(self, *args, **kwargs):
+                        super().__init__(*args, **kwargs)
+                        # HTTP and TLS makefile readers both use SocketIO. Check
+                        # cancellation in the reading thread; Windows timed reads
+                        # cannot rely on another thread's shutdown waking select.
+                        raw = self.fp.raw
+                        raw._sock = _ControlledReadSocket(raw._sock, control)
+
+                class ControlledConnection(base):
+                    response_class = ControlledResponse
+
+                self._connection_classes[base] = ControlledConnection
+            # Pools belong to this request's Session, including proxy/SOCKS pools.
+            pool.ConnectionCls = self._connection_classes[base]
+        return pool
+
+    def get_connection(self, *args, **kwargs):
+        return self._controlled_pool(super().get_connection(*args, **kwargs))
+
+    def get_connection_with_tls_context(self, *args, **kwargs):
+        return self._controlled_pool(super().get_connection_with_tls_context(*args, **kwargs))
+
+
 @contextmanager
 def model_response(url, *, control=None, **kwargs):
     if control is not None: control.check()
+    if control is not None and control.deadline is not None:
+        remaining = control.deadline - time.monotonic()
+        timeout = kwargs.get('timeout')
+        if isinstance(timeout, requests.adapters.TimeoutSauce):
+            timeout = timeout.clone()
+        elif isinstance(timeout, tuple):
+            timeout = requests.adapters.TimeoutSauce(connect=timeout[0], read=timeout[1])
+        else:
+            timeout = requests.adapters.TimeoutSauce.from_float(timeout)
+        timeout.total = min(timeout.total, remaining) if timeout.total is not None else remaining
+        kwargs['timeout'] = timeout
     try:
-        with (requests.Session() if control is not None else nullcontext(requests)) as client, \
-                client.post(url, **kwargs) as response:
-            # urllib3 1.x otherwise accepts a truncated body as a clean EOF.
-            response.raw.enforce_content_length = True
-            if control is not None: control.check()
-            yield response
-            if control is not None: control.check()
+        with (requests.Session() if control is not None else nullcontext(requests)) as client:
+            if control is not None and (control.deadline is not None or control.cancel_check is not None):
+                adapter = _ControlledHTTPAdapter(control)
+                client.mount('http://', adapter)
+                client.mount('https://', adapter)
+            with client.post(url, **kwargs) as response:
+                # urllib3 1.x otherwise accepts a truncated body as a clean EOF.
+                response.raw.enforce_content_length = True
+                if control is not None: control.check()
+                yield response
+                if control is not None: control.check()
     except BaseException:
         if control is not None: control.check()
         raise

@@ -55,11 +55,11 @@ class MarkdownSelectionError(ValueError):
 
 
 _NUMBERED_HEADING_RE = re.compile(
-    r'^\s*(?:[（(](?:\d+|[a-zA-Z]+|[ivxlcdmIVXLCDM]+|[一二三四五六七八九十百]+)[）)]\s*'
-    r'|[①-⑳]\s*'
-    r'|\d+(?:\.\d+)*(?!\s*年)(?:\s*[、.．：:]\s*|\s+)'
-    r'|第\s*(?:\d+(?:\.\d+)*|[一二三四五六七八九十百千万零〇两]+)\s*[章节部分篇]\s*[：:、.．]?\s*'
-    r'|[一二三四五六七八九十百千万零〇两]+\s*[、.．：:]\s*)'
+    r'^(?:(?:[0-9]+(?:\.[0-9]+)+\.?|[0-9]+\.)(?![0-9.])\s*'
+    r'|[零一二三四五六七八九十百千]+、\s*'
+    r'|（[零一二三四五六七八九十百千0-9]+）\s*'
+    r'|\((?:[0-9]+|[a-z]+|[A-Z]+)\)\s*'
+    r'|[①-⑳]\s*)'
 )
 _NUMBERED_CAPTION_RE = re.compile(
     r'^\s*(?:图|表|代码)\s*\d+(?:\.\d+)*\s*[：:.\s]?\s*'
@@ -78,14 +78,17 @@ def _media_reference_variants(value: Any) -> set[str]:
         return {raw, path} if path.startswith('/data/subagent/') else {raw}
     if lowered.startswith('file://'):
         return {raw, unquote(urlparse(raw).path)}
-    return {raw, unquote(raw)}
+    return {raw, unquote(raw), raw.replace('\\', '/'), unquote(raw).replace('\\', '/')}
 
 
 def strip_heading_numbering(value: str) -> str:
-    '''Remove visible heading numbering from generated/persisted heading text.'''
     text = (value or '').strip()
-    match = _NUMBERED_HEADING_RE.match(text)
-    return text[match.end():].strip() if match else text
+    wrapped = text.startswith('《') and text.endswith('》')
+    heading = text[1:-1].strip() if wrapped else text
+    clean = _NUMBERED_HEADING_RE.sub('', heading, count=1)
+    if clean == heading:
+        return text
+    return f'《{clean}》' if wrapped and clean else clean
 
 
 def strip_caption_numbering(value: str) -> str:
@@ -202,6 +205,12 @@ def _markdown_source_blocks(markdown: str) -> List[str]:
             continue
         if fence_match:
             fence = fence_match.group(1)
+        if fence is None and re.match(r'^[ \t]{0,3}#{1,6}(?:[ \t]+|$)', line):
+            if start is not None:
+                blocks.append(markdown[start:match.start()].rstrip('\r\n'))
+            blocks.append(line.rstrip('\r\n'))
+            start = None
+            continue
         if line.strip():
             start = match.start() if start is None else start
             continue

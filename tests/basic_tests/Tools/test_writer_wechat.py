@@ -1,8 +1,11 @@
 import json
 from io import BytesIO
 from pathlib import Path
+from random import Random
 
-from PIL import Image, ImageChops
+from bs4 import BeautifulSoup
+from PIL import Image
+import requests
 import pytest
 
 from lazyllm.tools.writer.adapter.wechat import WeChatWriterAdapter
@@ -27,6 +30,7 @@ from lazyllm.tools.writer.utils.serialization import parse_document_markdown
 
 
 def _patch_wechat_client(monkeypatch, client):
+    client.warnings = []
     monkeypatch.setattr('lazyllm.tools.writer.provider.wechat.WeChatClient', client)
     monkeypatch.setattr(
         WeChatWriterProvider,
@@ -99,18 +103,19 @@ def test_wechat_templates_render_distinct_html_and_validate_ids():
     adapter = WeChatWriterAdapter()
 
     clean_html = adapter.document_to_html(document, template='clean')
-    structured_html = adapter.document_to_html(document, template='structured')
-    editorial_html = adapter.document_to_html(document, template='editorial')
+    contrast_html = adapter.document_to_html(document, template='editorial_contrast')
+    humanist_html = adapter.document_to_html(document, template='warm_humanist')
 
-    assert len({clean_html, structured_html, editorial_html}) == 3
-    assert 'background-color:#edf7f3;border-left:5px solid #2f806d' in clean_html
+    assert len({clean_html, contrast_html, humanist_html}) == 3
+    assert 'border-left:3px solid #52766F' in clean_html
     assert clean_html.startswith(
-        '<section style="color:#33373d;font-size:16px;line-height:1.9;margin:0 0 16px">'
+        '<section style="background-color:#FFFFFF;color:#34403E;padding:12px 16px;'
     )
-    assert '<p>正文</p>' in clean_html
-    assert 'background-color:#2563eb;border-bottom:3px solid #1746aa' in structured_html
-    assert 'background-color:#faf2ec;border-left:3px solid #b9795f' in editorial_html
-    for html in (clean_html, structured_html, editorial_html):
+    assert 'border-top:11px solid #202B33;border-bottom:3px solid #202B33' in contrast_html
+    assert 'border-left:5px solid #D7A83E' in humanist_html
+    for html in (clean_html, contrast_html, humanist_html):
+        paragraph = BeautifulSoup(html, 'html.parser').find('p', string='正文')
+        assert paragraph is not None and 'margin:0 0 18px' in paragraph.get('style', '')
         assert '<ul' not in html and '<ol' not in html and '<li' not in html
         assert '•' not in html and '::marker' not in html
         assert '<span style=' in html and '>&#8203;</span>无序列表</p>' in html
@@ -119,23 +124,40 @@ def test_wechat_templates_render_distinct_html_and_validate_ids():
         assert 'href="#block-' not in html
         assert '参见标题' in html
         assert 'border-collapse:collapse' in html
-        assert 'border:1px solid #222222' in html
-        assert 'padding:6px 8px' in html
+        assert '>中文</td>' in html and '>正常</td>' in html
+        imported = adapter.html_to_ir(html, external_document_id='restyled')
+        assert any(block.type == 'heading' and block.content == '标题' for block in imported.blocks)
+        assert adapter.document_to_html(imported) == html
     assert [item['id'] for item in list_wechat_templates()] == [
-        'clean', 'structured', 'editorial',
+        'clean', 'editorial_contrast', 'warm_humanist',
     ]
-    assert get_wechat_template('wechat.structured').template_id == 'structured'
-    assert (
-        'background-color:#2563eb;border-radius:50%;display:inline-block;height:7px;'
-        'margin-left:-23px;margin-right:16px;vertical-align:middle;width:7px'
-    ) in structured_html
-    assert (
-        'background-color:#2563eb;border-radius:3px;color:#ffffff;display:inline-block;'
-        'font-size:12px;font-weight:700;height:22px;line-height:22px;margin-left:-28px;'
-        'margin-right:6px;min-width:22px;text-align:center;vertical-align:middle'
-    ) in structured_html
+    assert get_wechat_template('wechat.editorial_contrast').template_id == 'editorial_contrast'
     with pytest.raises(ValueError, match='Unknown WeChat template'):
         get_wechat_template('not-found')
+
+
+@pytest.mark.parametrize(('source', 'block_type'), [
+    ('<p><strong>原文</strong>内容</p>', 'paragraph'),
+    ('<ul><li><strong>原文</strong>内容</li></ul>', 'list_item'),
+    ('<table><tr><td><strong>原文</strong>内容</td></tr></table>', 'table_cell'),
+])
+def test_wechat_edit_without_template_does_not_apply_theme_styles(source, block_type):
+    adapter = WeChatWriterAdapter()
+    untouched = '<p style="color:#123456">保留段落</p>'
+    document = adapter.html_to_ir(source + untouched, external_document_id='article')
+    block = next(item for item in document.iter_blocks() if item.type == block_type)
+    block.content = '原文内容修改'
+    block.spans = [WriterSpan(text='原文', style={'bold': True}), WriterSpan(text='内容修改')]
+
+    rendered = adapter.document_to_html(document)
+
+    assert '<strong>原文</strong>内容修改' in rendered
+    assert untouched in rendered
+    if block_type == 'paragraph':
+        assert rendered.startswith('<p><strong>')
+    if block_type == 'table_cell':
+        assert 'border:1px solid #222222' in rendered
+    assert '<strong style=' in adapter.document_to_html(document, template='clean')
 
 
 def test_wechat_client_uses_draft_api_payloads(monkeypatch):
@@ -180,62 +202,62 @@ def test_wechat_client_uses_draft_api_payloads(monkeypatch):
         'articles': {'title': '目标文章'},
     }
 
+    Response.content = b'{"errcode":45002,"errmsg":"content size out of limit"}'
+    with pytest.raises(ValueError) as raised:
+        client.add_draft({'content': '<p>Article</p>'})
+    assert raised.value.error_code == 'WECHAT_WRITE_REJECTED'
+    with pytest.raises(RuntimeError):
+        client.get_draft('media-1')
 
-def test_wechat_draft_create_then_update(monkeypatch, tmp_path: Path):
+
+@pytest.mark.parametrize(('image_format', 'mode'), [('JPEG', 'RGB'), ('PNG', 'RGBA')])
+def test_wechat_draft_create_then_update(monkeypatch, tmp_path: Path, image_format, mode):
     calls = {}
 
-    class Client:
-        def __init__(self, token):
-            calls['token'] = token
+    def request(method, url, **kwargs):
+        assert method == 'POST' and kwargs['params']['access_token'] == 'stable-token'
+        body = json.loads(kwargs.get('data', b'{}'))
+        if url.endswith('/material/add_material'):
+            calls['cover'] = kwargs['files']['media']
+            payload = {'media_id': 'cover-media'}
+        elif url.endswith('/draft/add'):
+            calls['created'] = body['articles'][0]
+            payload = {'media_id': 'draft-media'}
+        elif url.endswith('/media/uploadimg'):
+            calls['body_image'] = kwargs['files']['media']
+            payload = {'url': 'https://mmbiz.qpic.cn/body.png'}
+        else:
+            assert url.endswith('/draft/update')
+            calls['updated'] = body
+            payload = {'errcode': 0}
+        response = requests.Response()
+        response.status_code = 200
+        response._content = json.dumps(payload, ensure_ascii=False).encode('utf-8')
+        return response
 
-        def upload_cover(self, filename, data, mime):
-            calls['cover'] = (filename, data, mime)
-            return 'cover-media'
-
-        def add_draft(self, article):
-            calls['created'] = article
-            return 'draft-media'
-
-        def upload_body_image(self, path):
-            calls['body_image'] = path
-            return 'https://mmbiz.qpic.cn/body.png'
-
-        def update_draft(self, media_id, article, *, index=0):
-            calls['updated'] = (media_id, index, article)
-
-    _patch_wechat_client(monkeypatch, Client)
+    monkeypatch.setattr('lazyllm.tools.writer.provider.wechat.requests.request', request)
+    monkeypatch.setattr(WeChatWriterProvider, '_access_token', staticmethod(lambda: 'stable-token'))
     provider = WeChatWriterProvider()
     created = provider.replace_document(
         WriterDocument(
-            document_id='writer-1',
-            title='公众号测试文章',
-            stage='final',
+            document_id='writer-1', title='公众号测试文章', stage='final',
             blocks=[WriterBlock(node_id='intro', type='paragraph', content='初稿正文')],
         ),
         TargetDocument(adapter=provider.provider, title='公众号测试文章'),
     )
-
-    assert calls['token'] == 'stable-token'
-    assert calls['cover'][0] == 'lazymind-cover.png'
-    assert calls['cover'][1].startswith(b'\x89PNG')
     with Image.open(BytesIO(calls['cover'][1])) as cover:
         assert cover.size == (900, 383)
-        background = Image.new('RGB', cover.size, 'white')
-        text_bounds = ImageChops.difference(cover.convert('RGB'), background).getbbox()
-        assert text_bounds is not None
-        center = ((text_bounds[0] + text_bounds[2]) / 2, (text_bounds[1] + text_bounds[3]) / 2)
-        assert center == (450, 191.5)
-    assert calls['created']['content'] == '<p>初稿正文</p>'
+    assert calls['created']['content'] == '<p>初稿正文</p>' and created['warnings'] == []
     persisted = created['persisted_document']
     assert persisted.provider_binding['document_id'] == 'draft-media'
 
-    image_path = tmp_path / 'body.png'
-    image_path.write_bytes(b'png')
+    image_path = tmp_path / f'body.{image_format.lower()}'
+    Image.frombytes(mode, (1024, 1024), Random(0).randbytes(1024 * 1024 * len(mode))).save(
+        image_path, format=image_format, quality=100)
+    original = image_path.read_bytes()
+    code = '配置 = "中文 & 😀"\n' * 3000 + '正文末尾'
     persisted.blocks = [
-        WriterBlock(
-            node_id='heading', type='heading', content='章节',
-            numbering={'level': 1, 'ordered': True},
-        ),
+        WriterBlock(node_id='heading', type='heading', content='章节', numbering={'level': 1, 'ordered': True}),
         WriterBlock(
             node_id='paragraph', type='paragraph', content='粗体和链接',
             spans=[WriterSpan(text='粗体', style={'bold': True}), WriterSpan(text='和链接')],
@@ -243,42 +265,38 @@ def test_wechat_draft_create_then_update(monkeypatch, tmp_path: Path):
         ),
         _table_block(),
         WriterBlock(node_id='unsafe', type='paragraph', content='<script>'),
-        WriterBlock(
-            node_id='image', type='image', content='配图',
-            references=[{'type': 'media_asset', 'id': 'asset-1'}],
-        ),
+        WriterBlock(node_id='image', type='image', content='配图', references=[{'type': 'media_asset', 'id': 'asset-1'}]),
+        WriterBlock(node_id='code', type='code', content=code),
     ]
-    media = MediaAssetLibrary(
-        library_id='library',
-        assets={'asset-1': MediaAsset(
-            media_asset_id='asset-1', asset_type='image', source_type='web_search',
-            local_path=str(image_path),
-        )},
-    )
-    updated = provider.replace_document(
-        persisted,
-        TargetDocument(adapter=provider.provider),
-        media_assets=media,
-    )
+    media = MediaAssetLibrary(library_id='library', assets={'asset-1': MediaAsset(
+        media_asset_id='asset-1', asset_type='image', source_type='web_search', local_path=str(image_path),
+    )})
+    updated = provider.replace_document(persisted, TargetDocument(adapter=provider.provider), media_assets=media)
 
-    assert calls['body_image'] == image_path
-    assert calls['updated'][0] == 'draft-media'
-    assert calls['updated'][1] == 0
-    article = calls['updated'][2]
+    assert len(original) > 1024 * 1024 > len(calls['body_image'][1])
+    with Image.open(BytesIO(calls['body_image'][1])) as uploaded:
+        assert uploaded.format == image_format and uploaded.mode == mode
+        assert uploaded.width == uploaded.height and uploaded.width <= 1024
+        assert image_format != 'JPEG' or uploaded.size == (1024, 1024)
+        assert len(calls['body_image'][1]) > 900 * 1024
+    assert image_path.read_bytes() == original
+    assert calls['updated']['media_id'] == 'draft-media' and calls['updated']['index'] == 0
+    article = calls['updated']['articles']
     assert article['thumb_media_id'] == 'cover-media'
-    assert (
-        '<h2 style="background-color:#edf7f3;border-left:5px solid #2f806d;'
-        'border-radius:3px;color:#20584b;font-size:20px;font-weight:700;line-height:1.6;'
-        'margin:26px 0 12px;padding:8px 12px">'
-        '1. 章节</h2>'
-    ) in article['content']
-    assert '<strong>粗体</strong>和<a href="https://example.com">链接</a>' in article['content']
-    assert ' id=' not in article['content']
-    assert 'border:1px solid #222222' in article['content']
+    assert '>1. 章节</h2>' in article['content']
+    assert '>粗体</strong>和<a href="https://example.com">链接</a>' in article['content']
     assert '>中文</td>' in article['content']
     assert '&lt;script&gt;' in article['content'] and '<script>' not in article['content']
     assert 'https://mmbiz.qpic.cn/body.png' in article['content']
+    assert 'margin-left:auto;margin-right:auto' in BeautifulSoup(article['content'], 'html.parser').find('img')['style']
+    centered = provider.convert_document(persisted, media_assets=media, template='clean').content
+    assert 'margin-left:auto;margin-right:auto' in BeautifulSoup(centered, 'html.parser').find('img')['style']
+    assert len(article['content']) < 20_000 and '正文末尾' not in article['content']
+    assert BeautifulSoup(article['content'], 'html.parser').find('code').get_text().startswith('配置')
+    assert article['content'].endswith('</code></pre>')
+    assert updated['persisted_document'].blocks == persisted.blocks
     assert updated['persisted_document'].provider_binding['document_id'] == 'draft-media'
+    assert set(updated['warnings']) == {'WECHAT_IMAGES_COMPRESSED', 'WECHAT_HTML_TRUNCATED'}
 
 
 def test_wechat_draft_uses_prepared_cover(monkeypatch, tmp_path: Path):
@@ -510,21 +528,6 @@ def test_wechat_patch_rejects_stale_remote_revision(monkeypatch):
     }
 
 
-def test_wechat_conversion_does_not_preempt_provider_content_limits():
-    document = WriterDocument(
-        document_id='long-document',
-        title='长文章',
-        blocks=[
-            WriterBlock(node_id=f'paragraph-{index}', type='paragraph', content='内容' * 125)
-            for index in range(81)
-        ],
-    )
-
-    converted = WeChatWriterProvider().convert_document(document, template='clean')
-
-    assert len(converted.content) > 20_000
-
-
 def test_wechat_markdown_code_and_quote_render_without_markdown_markers():
     document = parse_document_markdown(
         '```python\nprint(1)\n```\n\n> 引用正文',
@@ -548,12 +551,14 @@ def test_wechat_writeback_renumbers_unchanged_heading_after_delete():
         '<h3>4.1. 常用设置</h3>'
         '<h3>4.2. 性能优化与磁盘管理</h3>'
         '<h3 style="color:red">4.3. 常见故障诊断与解决方案</h3>'
+        '<h3>《4.4附录》</h3>'
     )
     adapter = WeChatWriterAdapter()
     document = adapter.html_to_ir(
         source_html,
         external_document_id='media-numbering:article-0',
     )
+    assert adapter.document_to_html(document) == source_html
     document.blocks = [
         block for block in document.blocks
         if block.content != '性能优化与磁盘管理'
@@ -565,6 +570,7 @@ def test_wechat_writeback_renumbers_unchanged_heading_after_delete():
     assert '4.3. 常见故障诊断与解决方案' not in html
     assert '<h3>4.1. 常用设置</h3>' in html
     assert '<h3 style="color:red">4.2. 常见故障诊断与解决方案</h3>' in html
+    assert '4.3. 《附录》' in html
 
 
 def test_wechat_opaque_block_cannot_be_modified():

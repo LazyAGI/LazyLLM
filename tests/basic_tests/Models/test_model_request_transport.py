@@ -20,7 +20,7 @@ from urllib3.response import HTTPResponse
 import lazyllm
 from lazyllm.module.llms.onlinemodule.base import ModelCallError, ModelFailureCode
 from lazyllm.module.llms.onlinemodule.base.model_request import (
-    ModelCallControl, model_response, response_chunks, response_frames,
+    ModelCallControl, _ModelCallDeadlineExceeded, model_response, response_chunks, response_frames,
 )
 
 
@@ -36,6 +36,71 @@ def serving(server):
         thread.join(2)
 
 
+def send_trickling_headers(handler, release):
+    try:
+        handler.wfile.write(b'HTTP/1.1 200 OK\r\nX-Progress: ')
+        handler.wfile.flush()
+        for _ in range(100):
+            if release.wait(0.02):
+                break
+            handler.wfile.write(b'x')
+            handler.wfile.flush()
+    except OSError:
+        pass
+    finally:
+        handler.close_connection = True
+
+
+@pytest.mark.parametrize('phase', ['headers', 'slow-headers', 'silent-body', 'continuous-body'])
+@pytest.mark.parametrize('keep_alive', [False, True])
+def test_deadline_interrupts_request_instead_of_leaving_a_running_worker(phase, keep_alive):
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = 'HTTP/1.1'
+
+        def log_message(self, *_args):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            if phase == 'slow-headers':
+                send_trickling_headers(self, release)
+                return
+            if phase == 'headers':
+                release.wait(2)
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/event-stream')
+            self.send_header('Connection', 'keep-alive' if keep_alive else 'close')
+            if keep_alive:
+                self.send_header('Content-Length', '100000')
+            self.end_headers()
+            try:
+                if phase == 'silent-body':
+                    self.wfile.flush()
+                    release.wait(2)
+                elif phase == 'continuous-body':
+                    while not release.wait(0.01):
+                        self.wfile.write(b'data: partial\n\n')
+                        self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                self.close_connection = True
+
+    with serving(ThreadingHTTPServer(('127.0.0.1', 0), Handler)) as server:
+        started = time.monotonic()
+        control = ModelCallControl(deadline=started + 0.15)
+        try:
+            with pytest.raises(_ModelCallDeadlineExceeded):
+                with model_response(f'http://127.0.0.1:{server.server_port}/chat', json={},
+                                    stream=True, timeout=2, control=control) as response:
+                    list(response_frames(response, True, control))
+            assert time.monotonic() - started < 0.8
+        finally:
+            release.set()
+
+
 def test_controlled_large_json_does_not_allocate_per_byte_fragments():
     body = b'{"text":"' + b'x' * (1024 * 1024) + b'"}'
     response = requests.Response()
@@ -47,6 +112,56 @@ def test_controlled_large_json_does_not_allocate_per_byte_fragments():
     finally:
         tracemalloc.stop()
     assert peak < 12 * 1024 * 1024
+
+
+@pytest.mark.parametrize('phase', ['headers', 'body'])
+@pytest.mark.parametrize('outcome', ['finish', 'cancel', 'timeout'])
+def test_polling_preserves_partial_response_and_read_timeout(monkeypatch, phase, outcome):
+    release, cancel = threading.Event(), threading.Event()
+    read = socket.socket.recv_into
+    polls = []
+
+    def observed_read(sock, *args, **kwargs):
+        try:
+            return read(sock, *args, **kwargs)
+        except socket.timeout:
+            polls.append(sock.gettimeout())
+            if len(polls) == 2 and outcome != 'timeout':
+                (release if outcome == 'finish' else cancel).set()
+            raise
+
+    monkeypatch.setattr(socket.socket, 'recv_into', observed_read)
+    monkeypatch.setattr(socket.socket, 'shutdown', lambda *_args: None)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_args): pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers['Content-Length']))
+            header = b'HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\n'
+            prefix, suffix = (header[:8], header[8:] + b'abcdef') if phase == 'headers' else (header + b'abc', b'def')
+            self.wfile.write(prefix)
+            self.wfile.flush()
+            if release.wait(2):
+                self.wfile.write(suffix)
+
+    with serving(ThreadingHTTPServer(('127.0.0.1', 0), Handler)) as server:
+        try:
+            def request():
+                with model_response(f'http://127.0.0.1:{server.server_port}/chat', json={}, stream=True,
+                                    timeout=0.3, control=ModelCallControl(cancel_check=cancel.is_set)) as response:
+                    return response.content
+
+            if outcome == 'finish':
+                assert request() == b'abcdef'
+            else:
+                error = asyncio.CancelledError if outcome == 'cancel' else requests.RequestException
+                with pytest.raises(error, match='cancelled' if outcome == 'cancel' else '[Tt]imed out'):
+                    request()
+            assert len(polls) >= 2
+            assert all(0 < timeout <= 0.05 for timeout in polls)
+        finally:
+            release.set()
 
 
 def test_controlled_sse_uses_bounded_reads(monkeypatch):
@@ -235,6 +350,9 @@ def proxy_endpoint(tmp_path, monkeypatch):  # noqa: C901 - local HTTP, CONNECT a
                 if phase == 'headers':
                     release.wait(3)
                 try:
+                    if phase == 'slow-headers':
+                        send_trickling_headers(self, release)
+                        return
                     self.send_response(200)
                     self.end_headers()
                     if phase == 'stream':
@@ -354,12 +472,13 @@ def proxy_endpoint(tmp_path, monkeypatch):  # noqa: C901 - local HTTP, CONNECT a
 
 @pytest.mark.parametrize('scheme', ['http', 'https', 'socks4', 'socks4a', 'socks5', 'socks5h'])
 @pytest.mark.parametrize('target_scheme', ['http', 'https'])
-@pytest.mark.parametrize('controlled', [False, True])
+@pytest.mark.parametrize('controlled', [False, True, 'deadline'])
 def test_controlled_proxy_request_preserves_routing_and_auth(proxy_endpoint, scheme, target_scheme, controlled):
     start, seen, destinations, credentials, _, _ = proxy_endpoint
     with start(scheme, target_scheme, 'normal') as (proxy, target):
+        control = ModelCallControl(deadline=time.monotonic() + 3 if controlled == 'deadline' else None)
         with model_response(target, data=b'fixture-body', proxies={target_scheme: proxy},
-                            control=ModelCallControl() if controlled else None,
+                            control=control if controlled else None,
                             timeout=3) as response:
             assert response.content == b'proxied'
     assert seen == [b'fixture-body']
@@ -372,6 +491,19 @@ def test_controlled_proxy_request_preserves_routing_and_auth(proxy_endpoint, sch
         assert credentials == [(b'fixture-user', b'fixture-pass' if scheme.startswith('socks5') else b'')]
     else:
         assert b'Proxy-Authorization: Basic ' in credentials[0]
+
+
+@pytest.mark.parametrize('scheme', ['http', 'https', 'socks5h'])
+def test_deadline_interrupts_slow_headers_through_tls_proxy(proxy_endpoint, scheme):
+    start, _, _, _, _, _ = proxy_endpoint
+    with start(scheme, 'https', 'slow-headers') as (proxy, target):
+        started = time.monotonic()
+        control = ModelCallControl(deadline=started + 0.3)
+        with pytest.raises(_ModelCallDeadlineExceeded):
+            with model_response(target, data=b'fixture-body', proxies={'https': proxy},
+                                stream=True, control=control, timeout=2):
+                pytest.fail('Incomplete headers were accepted')
+        assert time.monotonic() - started < 1
 
 
 def test_controlled_ip_request_preserves_environment_proxy(proxy_endpoint, monkeypatch):
@@ -446,7 +578,7 @@ def test_proxy_preserves_certificate_verification(proxy_endpoint, monkeypatch, s
     assert seen == ([] if verify else [b'fixture-body'])
 
 
-@pytest.mark.parametrize('controlled', [False, True])
+@pytest.mark.parametrize('controlled', [False, True, 'deadline'])
 def test_https_proxy_uses_only_the_selected_ca_bundle(proxy_endpoint, monkeypatch, tmp_path, controlled):
     start, seen, destinations, _, _, _ = proxy_endpoint
     monkeypatch.setenv('SSL_CERT_FILE', os.environ['REQUESTS_CA_BUNDLE'])
@@ -454,15 +586,16 @@ def test_https_proxy_uses_only_the_selected_ca_bundle(proxy_endpoint, monkeypatc
     trustme.CA().cert_pem.write_to_path(other_ca)
     monkeypatch.setenv('REQUESTS_CA_BUNDLE', str(other_ca))
     with start('https', 'https', 'normal') as (proxy, target):
+        control = ModelCallControl(deadline=time.monotonic() + 3 if controlled == 'deadline' else None)
         with pytest.raises((requests.exceptions.SSLError, requests.exceptions.ProxyError),
                            match='CERTIFICATE_VERIFY_FAILED'):
             with model_response(target, data=b'fixture-body', proxies={'https': proxy}, timeout=1,
-                                control=ModelCallControl() if controlled else None):
+                                control=control if controlled else None):
                 pytest.fail('Proxy certificate outside the selected CA bundle was trusted')
     assert seen == destinations == []
 
 
-@pytest.mark.parametrize('controlled', [False, True])
+@pytest.mark.parametrize('controlled', [False, True, 'deadline'])
 def test_https_proxy_checks_its_hostname(proxy_endpoint, monkeypatch, controlled):
     start, seen, destinations, _, _, _ = proxy_endpoint
     resolve = socket.getaddrinfo
@@ -472,9 +605,10 @@ def test_https_proxy_checks_its_hostname(proxy_endpoint, monkeypatch, controlled
 
     monkeypatch.setattr(socket, 'getaddrinfo', resolve_wrong_name)
     with start('https', 'https', 'normal') as (proxy, target):
+        control = ModelCallControl(deadline=time.monotonic() + 3 if controlled == 'deadline' else None)
         proxy = proxy.replace('localhost', 'wrong.invalid')
         with pytest.raises((requests.exceptions.SSLError, requests.exceptions.ProxyError), match='(?i)hostname'):
             with model_response(target, data=b'fixture-body', proxies={'https': proxy},
-                                control=ModelCallControl() if controlled else None, timeout=3):
+                                control=control if controlled else None, timeout=3):
                 pytest.fail('Proxy certificate with a mismatched hostname was trusted')
     assert seen == destinations == []

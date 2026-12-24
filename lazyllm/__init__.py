@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 
-__version__ = '0.7.5'
+__version__ = '1.6a0'
 
 import importlib
 import builtins

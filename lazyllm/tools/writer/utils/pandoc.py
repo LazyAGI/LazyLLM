@@ -21,7 +21,7 @@ PANDOC_PATH_ENV = 'LAZYMIND_PANDOC_PATH'
 RUNTIME_ROOT_ENV = 'LAZYMIND_RUNTIME_ROOT'
 PANDOC_REQUIRED_VERSION = '3.11'
 # LazyMind Markdown is GFM with tables, strikeout, task lists, footnotes,
-# dollar-delimited math, autolinks, emoji, and raw HTML parsing. YAML metadata
+# dollar/backslash-delimited math, autolinks, emoji, and raw HTML parsing. YAML metadata
 # is disabled so document input cannot override controlled template metadata.
 # GFM does not enable raw TeX, so LaTeX commands in Markdown remain plain text.
 PANDOC_READER = 'gfm-yaml_metadata_block'
@@ -68,6 +68,9 @@ _MARKDOWN_BIBLIOGRAPHY_ENTRY_RE = re.compile(
     r'^[ \t]*\\\[(?P<number>[1-9]\d*)\][ \t]+(?P<content>\S.*?)[ \t]*$'
 )
 _MARKDOWN_CITATION_RE = re.compile(r'\\\[(?P<number>[1-9]\d*)\]')
+_PAPER_ANCHOR_RE = re.compile(r'''^\s*<a\s+id=(["'])(paper-[\w.-]+)\1\s*>\s*</a>\s*$''')
+_PAPER_ENTRY_RE = re.compile(r'^\[([1-9]\d*)\]\s+(\S.*)$')
+_PAPER_CITATION_RE = re.compile(r'\[\\\[[1-9]\d*\\\]\]\(#paper-ref-([\w.-]+)\)')
 _GENERATED_ANCHOR_KIND = {
     'section': 'sec',
     'figure': 'figure',
@@ -295,7 +298,8 @@ def _scan_markdown_objects(
                     end += 1
                     break
                 end += 1
-            objects.append(_MarkdownObject('code', index, end, ''))
+            kind = 'equation' if line[fence.end():].strip() == 'math' else 'code'
+            objects.append(_MarkdownObject(kind, index, end, ''))
             index = end
             continue
 
@@ -409,17 +413,28 @@ def _citation_link(number: int) -> str:
     return f'[\\[{number}\\]](#writer-cite-ref-{number:03d})'
 
 
-def _rewrite_line_citations(line: str, entry_numbers: set[int]) -> str:
+def _rewrite_line_citations(line: str, entry_numbers: set[int], *, source_numbers=None) -> str:
+    def rewrite(prose):
+        if source_numbers is not None:
+            return _PAPER_CITATION_RE.sub(
+                lambda match: _citation_link(source_numbers[match[1]])
+                if match[1] in source_numbers else match[0], prose,
+            )
+        return _MARKDOWN_CITATION_RE.sub(
+            lambda match: _citation_link(int(match.group('number')))
+            if int(match.group('number')) in entry_numbers else match.group(0), prose,
+        )
+
+    return _rewrite_inline_prose(line, rewrite)
+
+
+def _rewrite_inline_prose(line, rewrite):
     parts: list[str] = []
     cursor = 0
     while cursor < len(line):
         opening = line.find('`', cursor)
         prose_end = len(line) if opening < 0 else opening
-        parts.append(_MARKDOWN_CITATION_RE.sub(
-            lambda match: _citation_link(int(match.group('number')))
-            if int(match.group('number')) in entry_numbers else match.group(0),
-            line[cursor:prose_end],
-        ))
+        parts.append(rewrite(line[cursor:prose_end]))
         if opening < 0:
             break
         fence_end = opening
@@ -436,11 +451,105 @@ def _rewrite_line_citations(line: str, entry_numbers: set[int]) -> str:
     return ''.join(parts)
 
 
+def _normalize_math_delimiters(lines):
+    opening = None
+    closing = None
+    previous = -1
+    for index, line in _unfenced_lines(lines):
+        if index != previous + 1:
+            opening = None
+        previous = index
+        if opening is not None:
+            if line.strip() == closing:
+                # GFM otherwise reads standalone = or --- inside math as headings.
+                indent = lines[opening][:len(lines[opening]) - len(lines[opening].lstrip())]
+                lines[opening] = indent + '```math'
+                lines[index] = indent + '```'
+                opening = None
+        elif re.fullmatch(r'[ \t]{0,3}(\$\$|\\\[)[ \t]*', line):
+            opening = index
+            closing = '$$' if line.strip() == '$$' else r'\]'
+        else:
+            display = re.fullmatch(r'([ \t]{0,3})\\\[(.+)\\\]([ \t]*)', line)
+            lines[index] = (display[1] + '$$' + display[2] + '$$' + display[3] if display else
+                            _rewrite_inline_prose(line, lambda text: re.sub(
+                                r'(?<!\\)\\\((.+?)\\\)', lambda match: '$' + match[1] + '$', text)))
+    return lines
+
+
+def _unfenced_lines(lines: Sequence[str]):
+    fence_marker = None
+    for index, line in enumerate(lines):
+        fence = _MARKDOWN_FENCE_RE.match(line)
+        if fence:
+            marker = fence['fence']
+            if fence_marker is None:
+                fence_marker = marker
+            elif marker[0] == fence_marker[0] and len(marker) >= len(fence_marker) \
+                    and not line[fence.end():].strip():
+                fence_marker = None
+        elif fence_marker is None:
+            yield index, line
+
+
+def _normalize_paper_bibliography(
+    lines: Sequence[str], *, materialized_numbering: bool,
+) -> Optional[list[str]]:
+    # Only the explicitly delimited, published bibliography owns stable source IDs.
+    anchors = [(i, anchor[2]) for i, line in _unfenced_lines(lines)
+               if (anchor := _PAPER_ANCHOR_RE.fullmatch(line))]
+    starts = [i for i, name in anchors if name == 'paper-references-start']
+    ends = [i for i, name in anchors if name == 'paper-references-end']
+    if not starts and not ends:
+        return None
+    if len(starts) != 1 or len(ends) != 1 or starts[0] >= ends[0]:
+        raise ValueError('Invalid paper bibliography boundaries.')
+    start, end = starts[0], ends[0]
+    content = [line.strip() for line in lines[start + 1:end] if line.strip()]
+    if content and _MARKDOWN_ANCHOR_RE.fullmatch(content[0]) and _MARKDOWN_ANCHOR_ID_RE.search(content[0]):
+        content.pop(0)
+    heading = _MARKDOWN_ATX_HEADING_RE.fullmatch(content[0]) if content else None
+    bold_heading = re.fullmatch(r'\*\*(.+)\*\*', content[0]) if content else None
+    title = _clean_heading_caption(heading['title'], materialized_numbering) if heading else (
+        bold_heading[1].strip() if bold_heading else ''
+    )
+    if not title or len(content) % 2 != 1:
+        raise ValueError('Invalid paper bibliography entries.')
+    source_numbers = {}
+    entries = []
+    for offset in range(1, len(content), 2):
+        anchor = _PAPER_ANCHOR_RE.fullmatch(content[offset])
+        entry = _PAPER_ENTRY_RE.fullmatch(content[offset + 1])
+        if not anchor or not anchor[2].startswith('paper-ref-') or not entry:
+            raise ValueError('Invalid paper bibliography entry.')
+        source_id = anchor[2].removeprefix('paper-ref-')
+        number = int(entry[1])
+        if not source_id or source_id in source_numbers or number != len(entries) + 1:
+            raise ValueError('Duplicate or unordered paper bibliography entry.')
+        source_numbers[source_id] = number
+        entries.append((number, entry[2].replace(r'\[', '&#91;').replace(r'\]', '&#93;')))
+    if not entries:
+        raise ValueError('Empty paper bibliography.')
+
+    body = list(lines)
+    for index, line in _unfenced_lines(lines):
+        if not start <= index <= end:
+            body[index] = _rewrite_line_citations(line, set(), source_numbers=source_numbers)
+    bibliography = [f'<a data-writer-bibliography="begin" data-title="{escape(title, quote=True)}"></a>', '']
+    for number, citation in entries:
+        bibliography.extend([f'<a data-writer-bibitem="ref-{number:03d}"></a>', '', citation, ''])
+    bibliography.extend(['<a data-writer-bibliography="end"></a>', ''])
+    return body[:start] + bibliography + body[end + 1:]
+
+
 def _normalize_numbered_bibliography(
     lines: Sequence[str],
     *,
     materialized_numbering: bool,
 ) -> list[str]:
+    paper = _normalize_paper_bibliography(lines, materialized_numbering=materialized_numbering)
+    if paper is not None:
+        return paper
     bibliography = _find_numbered_bibliography(
         lines, materialized_numbering=materialized_numbering,
     )
@@ -496,7 +605,7 @@ def normalize_writer_markdown_for_latex(
     newline = '\r\n' if '\r\n' in markdown else '\n'
     trailing_newline = markdown.endswith(('\n', '\r'))
     lines = _normalize_numbered_bibliography(
-        markdown.splitlines(), materialized_numbering=materialized_numbering,
+        _normalize_math_delimiters(markdown.splitlines()), materialized_numbering=materialized_numbering,
     )
     used_ids = {
         match.group('id')
@@ -724,7 +833,7 @@ def run_pandoc(
 def markdown_to_latex(
     markdown: str,
     *,
-    language: str = 'zh-CN',
+    language: Optional[str] = None,
     pandoc_path: Optional[str] = None,
     required_version: str = PANDOC_REQUIRED_VERSION,
     timeout_seconds: float = DEFAULT_CONVERSION_TIMEOUT_SECONDS,
@@ -735,6 +844,9 @@ def markdown_to_latex(
     '''Convert a Markdown string to standalone LaTeX with the supported Pandoc version.'''
     executable = resolve_pandoc_path(pandoc_path)
     check_pandoc_version(executable, required_version=required_version)
+    chinese_characters = len(re.findall(r'[\u3400-\u9fff]', markdown))
+    english_words = len(re.findall(r'\b[A-Za-z]+\b', markdown))
+    language = language or ('zh-CN' if chinese_characters > english_words else 'en-US')
     try:
         template_resource = latex_template_resource(language)
         filter_resource = writer_latex_filter_resource()

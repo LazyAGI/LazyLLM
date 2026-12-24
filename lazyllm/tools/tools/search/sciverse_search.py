@@ -42,6 +42,15 @@ def _authors(value: Any) -> List[str]:
     return names
 
 
+def _publication_year(value: Any) -> Optional[int]:
+    # Sciverse serializes numeric metadata as floats (for example, 2024.0).
+    try:
+        number = float(value)
+        return int(number) if number.is_integer() and 1 <= number <= 9999 else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
 class SciverseSearch(SearchBase):
     __public_apis__ = SearchBase.__public_apis__ + ['meta_search', 'meta_catalog']
 
@@ -132,7 +141,7 @@ class SciverseSearch(SearchBase):
         if not isinstance(data, dict):
             return []
 
-        return self._normalize_items(_items(data)[:limit], include_content=include_content, search_type='agentic')
+        return self._normalize_items(_items(data)[:limit], include_content=include_content)
 
     @fc_register(host_file='NONE')
     def meta_search(
@@ -203,7 +212,6 @@ class SciverseSearch(SearchBase):
             'items': self._normalize_items(
                 _items(data),
                 include_content=include_content,
-                search_type='meta',
             ),
             'total_count': data.get('total_count'),
             'total_pages': data.get('total_pages'),
@@ -230,23 +238,24 @@ class SciverseSearch(SearchBase):
         items: List[Dict[str, Any]],
         *,
         include_content: bool,
-        search_type: str,
     ) -> List[dict]:
         out: List[dict] = []
         for item in items:
             title = str(item.get('title') or item.get('paper_title') or item.get('name') or '').strip()
             doi = str(item.get('doi') or item.get('publication_doi') or '').strip()
             url = str(item.get('url') or item.get('paper_url') or item.get('source_url') or '').strip()
-            if not url and doi and search_type == 'meta':
+            if not url and doi:
                 url = f'https://doi.org/{doi}'
 
             abstract = str(item.get('abstract') or item.get('summary') or item.get('description') or '').strip()
             chunk = str(item.get('chunk') or item.get('text') or item.get('content') or '').strip()
             content = chunk or abstract
             extra = {
+                'abstract': abstract,
                 'doc_id': item.get('doc_id') or item.get('document_id') or item.get('id'),
                 'doi': doi,
-                'year': item.get('publication_published_year') or item.get('year') or item.get('published_year'),
+                'year': _publication_year(item.get('publication_published_year')
+                                          or item.get('year') or item.get('published_year')),
                 'venue': item.get('publication_venue_name_unified') or item.get('publication_venue_name')
                 or item.get('venue') or item.get('journal'),
                 'authors': _authors(item.get('author') or item.get('authors') or item.get('author_names')),

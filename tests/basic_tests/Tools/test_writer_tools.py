@@ -350,7 +350,33 @@ def test_text_response_strips_provider_think_block():
     assert tool._call_llm_text('prompt') == '正文'
 
 
-def test_stream_markdown_draft_is_isolated_and_returns_tool_result():
+@pytest.mark.parametrize('body', [
+    '{"topic": "证据可追溯性"}',
+    '# 研究选题\n\n## 研究问题\n能否提高证据可追溯性？\n',
+    '<think>inline reasoning</think>\n\n正文',
+    '',
+])
+def test_text_response_extracts_chat_content_without_mutating_response(body):
+    response = {'role': 'assistant', 'content': body, 'reasoning_content': 'provider reasoning'}
+    original = deepcopy(response)
+    tool = WriterToolBase(llm=lambda _: response)
+
+    assert tool._call_llm_text('prompt') == ('正文' if body.startswith('<think>') else body)
+    assert response == original
+
+
+@pytest.mark.parametrize('response', [
+    '正文\n\n## 研究问题\n保留换行。\n', None, 0, ['正文'], {'topic': '主题'},
+    {'content': None}, {'content': 0}, {'content': ['正文']},
+])
+def test_text_response_keeps_existing_fallback_for_other_response_types(response):
+    tool = WriterToolBase(llm=lambda _: response)
+
+    assert tool._call_llm_text('prompt') == (response if isinstance(response, str) else str(response))
+
+
+@pytest.mark.parametrize('structured_response', [False, True])
+def test_stream_markdown_draft_is_isolated_and_returns_tool_result(structured_response):
     chunks = [
         ('think', 'provider reasoning'),
         ('text', '  <thi'),
@@ -361,10 +387,15 @@ def test_stream_markdown_draft_is_isolated_and_returns_tool_result():
     task, instruction, context = _markdown_draft_inputs()
     queue = FileSystemQueue()
     queue.clear()
+    response = {
+        'role': 'assistant',
+        'content': ''.join(delta for tag, delta in chunks if tag == 'text'),
+        'reasoning_content': 'provider reasoning',
+    } if structured_response else None
 
     with tempfile.TemporaryDirectory() as directory:
         tool = WriterDraftingTools(
-            llm=_StreamingTextLLM(chunks),
+            llm=_StreamingTextLLM(chunks, response=response),
             artifact_store=directory,
         )
         with tool.stream_draft_section(
@@ -649,7 +680,6 @@ def test_update_writing_context_tool_result_from_paths():
 
         updated = load_artifact_json(result['context_path'], WritingContext)
         assert updated.document_summary.summary == '最终稿 这是最终输出内容。'
-        assert updated.meta['context_updates'][0]['summary'] == '最终稿 这是最终输出内容。'
 
 
 # ---------------------------------------------------------------------------
@@ -812,7 +842,7 @@ def test_create_context_writer_ir_none():
         )
 
         context = load_artifact_json(result['context_path'], WritingContext)
-        assert context.document_summary.structure_summary is None
+        assert context.document_summary is None
         assert context.block_summaries == []
 
 
@@ -896,8 +926,10 @@ def test_create_context_multiple_profiles():
         )
 
         context = load_artifact_json(result['context_path'], WritingContext)
-        assert context.document_summary.key_points == ['需求规格', '市场数据', '范文']
-        assert len(context.facts) == 3
+        assert context.document_summary is None
+        assert [fact.value for fact in context.facts] == [
+            '私有化部署', 'SaaS', '需求规格', '市场增长', '市场数据', '范文',
+        ]
         assert context.style_profile.notes == ['技术', '正式']
 
 
@@ -931,7 +963,7 @@ def test_update_context_first_update():
         updated = load_artifact_json(result['context_path'], WritingContext)
         assert updated.document_summary is not None
         assert updated.document_summary.summary == '第一章 这是第一章的内容。'
-        assert len(updated.meta.get('context_updates', [])) >= 1
+        assert 'context_updates' not in updated.meta
 
 
 def test_update_context_second_update():
@@ -962,7 +994,7 @@ def test_update_context_second_update():
 
         updated = load_artifact_json(result['context_path'], WritingContext)
         assert updated.document_summary.summary == '第二章 第二次更新的内容。'
-        assert len(updated.meta.get('context_updates', [])) >= 1
+        assert 'context_updates' not in updated.meta
 
 
 def test_update_context_writer_ir_as_pydantic():
@@ -1955,7 +1987,7 @@ def test_apply_patch_to_document_moves_and_restores_writer_identity():
         first, second = fs.get_doc_blocks.return_value
         moved = deepcopy(first)
         moved['block_id'] = 'moved-b1'
-        moved['heading1']['elements'][0]['text_run']['content'] = '1 新标题'
+        moved['heading1']['elements'][0]['text_run']['content'] = '1. 新标题'
         fs.get_doc_blocks.return_value = [second, moved]
         fs.move_block.return_value = {
             'provider_id_remap': {'b1': 'moved-b1'},
