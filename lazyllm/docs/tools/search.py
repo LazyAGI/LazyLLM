@@ -1109,3 +1109,90 @@ from lazyllm.tools.tools import KeenableSearch
 keenable = KeenableSearch()
 res = keenable.search('LazyLLM', max_results=3)
 ''')
+
+add_chinese_doc('SearchApiSearch', '''
+SearchApi 封装（https://www.searchapi.io），返回 Google 网页搜索结果。需配置 API key，无需搜索引擎 ID。
+
+如何申请 API Key：
+1. 打开 https://www.searchapi.io/ ，注册并登录。
+2. 在控制台中复制 API key。
+3. API 文档：https://www.searchapi.io/docs/google 。
+
+特性：
+- 仅返回标题、链接、摘要和日期等文本字段，不包含图标、缩略图等图片数据。
+- 部分结果的 url 是 Google 跳转链接（google.com/goto）。此时 title 会附带目标站点，如 "标题 (example.com)"。
+- 对跳转链接调用 get_content(item) 时，会先向 SearchApi 多发一次请求以获取真实网址，再读取网页，返回结果中的 url 为真实网址。
+  该步骤可能需要数十秒，且需使用执行搜索的同一个实例；无法获取真实网址时 content 为空，且 extra.content_read.fallback 为 True。
+
+Args:
+    api_key (str, optional): SearchApi API key；为空时从 dynamic_tool_auth["searchapi"] 读取。
+    base_url (str): API 根地址，默认 https://www.searchapi.io/api/v1。
+    timeout (int): 请求超时秒数，默认 30。
+    source_name (str): 结果来源标识，默认 "searchapi"。
+''')
+
+add_english_doc('SearchApiSearch', '''
+SearchApi wrapper (https://www.searchapi.io) that returns Google web search results. Requires an API key, but no search engine ID.
+
+How to get an API key:
+1. Go to https://www.searchapi.io/ , sign up and log in.
+2. Copy the API key from the dashboard.
+3. API docs: https://www.searchapi.io/docs/google .
+
+Features:
+- Only text fields (title, link, snippet and date) are returned; favicons, thumbnails and other image data are left out.
+- The url of some results is a Google redirect link (google.com/goto). Their title then names the destination site, e.g. "Title (example.com)".
+- For a redirect link, get_content(item) first sends one more request to SearchApi to get the real address, then reads the page; the url in the result is the real address.
+  This can take tens of seconds and needs the same instance that ran the search. When the real address is not available, content is empty and extra.content_read.fallback is True.
+
+Args:
+    api_key (str, optional): SearchApi API key; when omitted, reads dynamic_tool_auth["searchapi"].
+    base_url (str): API base URL, default https://www.searchapi.io/api/v1.
+    timeout (int): Request timeout in seconds, default 30.
+    source_name (str): Source identifier in results, default "searchapi".
+''')
+
+add_example('SearchApiSearch', '''
+from lazyllm.tools.tools import SearchApiSearch
+searchapi = SearchApiSearch(api_key='<your_searchapi_api_key>')
+res = searchapi('machine learning', max_results=5)
+''')
+
+add_chinese_doc('SearchApiSearch.search', f'''
+通过 SearchApi 执行 Google 网页搜索。
+
+{_GENERAL_SEARCH_GUIDANCE_ZH}
+
+Args:
+    query (str): 搜索关键词或自然语言问题。
+    max_results (int): 返回条数，取值范围 1–10，默认 10；超过 10 时按 10 处理。
+    time_period (str, optional): 时间范围，可选 "last_hour"、"last_day"、"last_week"、"last_month"、"last_year"；默认不限。
+    gl (str, optional): 搜索所在国家/地区代码，如 "cn"、"us"。
+    hl (str, optional): 界面语言代码，如 "zh-cn"、"en"。
+
+Returns:
+    List[Dict[str, Any]]: 统一格式的搜索结果列表，每条包含 title、url、snippet、source；有日期时 extra 中包含 date（str）。
+''')
+
+add_english_doc('SearchApiSearch.search', f'''
+Execute a Google web search through SearchApi.
+
+{_GENERAL_SEARCH_GUIDANCE_EN}
+
+Args:
+    query (str): Search keywords or natural language question.
+    max_results (int): Number of results, 1-10, default 10. Values above 10 are capped at 10.
+    time_period (str, optional): Time range, one of "last_hour", "last_day", "last_week", "last_month" or "last_year"; no limit by default.
+    gl (str, optional): Country code of the search, e.g. "us", "cn".
+    hl (str, optional): Interface language code, e.g. "en", "zh-cn".
+
+Returns:
+    List[Dict[str, Any]]: Unified search results, each with title, url, snippet and source; extra includes date (str) when the result has one.
+''')
+
+add_example('SearchApiSearch.search', '''
+from lazyllm.tools.tools import SearchApiSearch
+searchapi = SearchApiSearch(api_key='<your_searchapi_api_key>')
+res = searchapi.search('LazyLLM', max_results=3, time_period='last_month')
+page = searchapi.get_content(res[0])
+''')

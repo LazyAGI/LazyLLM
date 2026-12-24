@@ -53,6 +53,7 @@ res = searcher('calculus')
 | StackOverflowSearch | Stack Overflow 检索 | `from lazyllm.tools.tools import StackOverflowSearch` |
 | SemanticScholarSearch | Semantic Scholar 学术检索 | `from lazyllm.tools.tools import SemanticScholarSearch` |
 | GoogleBooksSearch | Google 图书检索 | `from lazyllm.tools.tools import GoogleBooksSearch` |
+| SearchApiSearch | 通过 SearchApi 进行 Google 网页搜索 | `from lazyllm.tools.tools import SearchApiSearch` |
 
 ---
 

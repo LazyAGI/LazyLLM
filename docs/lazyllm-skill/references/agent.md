@@ -55,7 +55,7 @@ Planner 生成解决方案蓝图，Worker 通过工具与环境交互并填充�
 
 Agent 可使用的工具均来自 **lazyllm.tools**，包括：
 
-- **搜索类**: GoogleSearch、TencentSearch、BingSearch、WikipediaSearch、ArxivSearch、BochaSearch、StackOverflowSearch、SemanticScholarSearch、GoogleBooksSearch 等，用于信息检索。
+- **搜索类**: GoogleSearch、TencentSearch、BingSearch、WikipediaSearch、ArxivSearch、BochaSearch、StackOverflowSearch、SemanticScholarSearch、GoogleBooksSearch、SearchApiSearch 等，用于信息检索。
 - **通用工具**: HttpTool（HTTP 请求）、Weather、Calculator、JsonExtractor、JsonConcentrator 等。
 - **SQL / 数据**: SqlManager、SqlCall，用于自然语言转 SQL 与表格问答，常与 ReactAgent 组合为 SQL Agent。
 - **代码与能力**: CodeGenerator（与 LLM 配合生成代码）、MCPClient（从 MCP 服务器获取工具）。

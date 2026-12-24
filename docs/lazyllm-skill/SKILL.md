@@ -219,7 +219,7 @@ print(agent('用户问题'))
 |------|------|------------------|
 | **RAG** | Document, Retriever, Reranker, SentenceSplitter, TempDocRetriever, GraphDocument, GraphRetriever, LLMParser | 知识库构建与检索，见 [references/rag.md](references/rag.md) |
 | **Agent** | fc_register, ReactAgent, PlanAndSolveAgent, ReWOOAgent, FunctionCallAgent, ToolManager, SkillManager, MCPClient | 工具注册、多类 Agent、MCP 工具，见 [references/agent.md](references/agent.md)、[assets/agent/tools.md](assets/agent/tools.md) |
-| **搜索与通用工具** | GoogleSearch, TencentSearch, BingSearch, WikipediaSearch, ArxivSearch, BochaSearch, HttpTool, Weather, Calculator, JsonExtractor, JsonConcentrator | Agent 可直接调用，见 [assets/agent/tools.md](assets/agent/tools.md) |
+| **搜索与通用工具** | GoogleSearch, TencentSearch, BingSearch, WikipediaSearch, ArxivSearch, BochaSearch, SearchApiSearch, HttpTool, Weather, Calculator, JsonExtractor, JsonConcentrator | Agent 可直接调用，见 [assets/agent/tools.md](assets/agent/tools.md) |
 | **SQL / 数据** | SqlManager, SqlCall, MongoDBManager, DBManager | 自然语言转 SQL、表格问答，见 [assets/agent/tools.md](assets/agent/tools.md) |
 | **代码与能力** | CodeGenerator, ParameterExtractor, QustionRewrite, code_interpreter, Sandbox | 代码生成与执行，可与 Agent 组合 |
 | **评测** | LLMContextRecall, NonLLMContextRecall, ContextRelevance, Faithfulness, ResponseRelevancy | RAG/检索评测，见 [assets/rag/retriever.md](assets/rag/retriever.md) |
