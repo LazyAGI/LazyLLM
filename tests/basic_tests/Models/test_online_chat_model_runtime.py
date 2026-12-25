@@ -1,3 +1,4 @@
+import base64
 import json
 import socket
 
@@ -588,6 +589,21 @@ def test_failure_public_dict_excludes_provider_diagnostics():
         'code': 'rate_limited',
         'diagnostic_id': 'diag-safe',
     }
+
+
+def test_minimax_m4_includes_local_and_remote_images(tmp_path):
+    png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jU1cAAAAASUVORK5CYII='
+    image = tmp_path / 'pixel.png'
+    image.write_bytes(base64.b64decode(png))
+    remote = 'https://example.org/cat.png'
+    model = lazyllm.OnlineChatModule(source='minimax', model='MiniMax-M4', api_key='test')
+
+    payload = model._prepare_request('Compare', lazyllm_files=[str(image), remote])[0]
+    assert payload['messages'][-1]['content'] == [
+        {'type': 'text', 'text': 'Compare'},
+        {'type': 'image_url', 'image_url': {'url': f'data:image/png;base64,{png}'}},
+        {'type': 'image_url', 'image_url': {'url': remote}},
+    ]
 
 
 def test_minimax_http_200_base_resp_is_provider_failure():

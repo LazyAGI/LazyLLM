@@ -69,6 +69,11 @@ class MinimaxChat(OnlineChatModuleBase, FileHandlerBase):
     def _get_system_prompt(self):
         return 'You are an intelligent assistant provided by Minimax. You are a helpful assistant.'
 
+    def _format_vl_chat_image_url(self, image_url, mime):
+        if image_url.startswith(('http://', 'https://')):
+            return [{'type': 'image_url', 'image_url': {'url': image_url}}]
+        return super()._format_vl_chat_image_url(image_url, mime)
+
     def _convert_msg_format(self, msg: Dict[str, Any]):
         '''Convert the reasoning_details in output to reasoning_content field in message'''
         choices = msg.get('choices')
