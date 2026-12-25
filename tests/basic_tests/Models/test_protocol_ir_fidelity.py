@@ -76,3 +76,30 @@ def test_default_text_formatter_projects_typed_content(monkeypatch):
     monkeypatch.setattr(requests.Session, 'send', send)
     model = OnlineChatModule(source='openai', model='test', api_key='test', stream=False)
     assert model('Finish') == '<think>Checked</think>Done'
+
+
+def test_anthropic_fallback_preserves_visible_tools_but_not_private_state():
+    from lazyllm.module.llms.onlinemodule.base.protocol_ir import MessageIR, _PROVIDER_ITEMS
+    message = {'role': 'assistant', 'content': 'Reading', 'tool_calls': [
+        {'id': 'call-a', 'function': {'name': 'read', 'arguments': '{"path":"a"}'}}],
+        _PROVIDER_ITEMS: {'protocol': 'anthropic', 'content': [
+            {'type': 'thinking', 'thinking': 'private', 'signature': 'signed'}]}}
+    before = deepcopy(message)
+    result = MessageIR.from_chat(message).to_responses()
+    assert result == [{'role': 'assistant', 'content': 'Reading'},
+                      {'type': 'function_call', 'call_id': 'call-a', 'name': 'read', 'arguments': '{"path":"a"}'}]
+    assert message == before
+
+
+def test_anthropic_native_context_cost_uses_observed_usage_without_encoding_signature():
+    from lazyllm.module.llms.onlinemodule.base.protocol_ir import MessageIR, _PROVIDER_ITEMS
+    visible = {'role': 'assistant', 'content': 'answer'}
+    message = {**visible, _PROVIDER_ITEMS: {'protocol': 'anthropic', 'output_tokens': 1200,
+               'content': [{'type': 'thinking', 'thinking': 'work', 'signature': 'x' * 20000},
+                           {'type': 'redacted_thinking', 'data': 'opaque'}]}}
+    cost = MessageIR.from_chat(message).estimate_tokens(len)
+    baseline = MessageIR.from_chat(visible).estimate_tokens(len)
+    assert cost == baseline + 1200
+    message[_PROVIDER_ITEMS]['output_tokens'] = -1
+    # Text of thinking remains countable when usage is unavailable; opaque bytes are not text tokens.
+    assert MessageIR.from_chat(message).estimate_tokens(len) >= baseline + len('work')
