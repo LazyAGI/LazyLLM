@@ -24,7 +24,11 @@ from .base import (
     UploadRequest,
 )
 from .doc_server import DEFAULT_OPENAPI_OUTPUT_PATH, DocServer
-from .doc_manager import DocManager  # Legacy compatibility export for advanced callers.
+from .doc_manager import DocManager
+
+def create_doc_server(*args, **kwargs):
+    kwargs.setdefault('openapi_url', '/openapi.json')
+    return DocServer(*args, **kwargs)
 
 __all__ = [
     'AddFileItem',
@@ -53,4 +57,5 @@ __all__ = [
     'TransferItem',
     'TransferRequest',
     'UploadRequest',
+    'create_doc_server',
 ]
