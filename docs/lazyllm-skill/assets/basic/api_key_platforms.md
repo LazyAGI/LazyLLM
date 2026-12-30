@@ -19,6 +19,7 @@ export LAZYLLM_<平台环境变量名>_API_KEY=<你的 key>
 | 通义千问 Qwen | `LAZYLLM_QWEN_API_KEY` | [阿里云百炼](https://bailian.console.aliyun.com/) |
 | 豆包 Doubao | `LAZYLLM_DOUBAO_API_KEY` | [火山引擎](https://console.volcengine.com/ark) |
 | 硅基流动 SiliconFlow | `LAZYLLM_SILICONFLOW_API_KEY` | [SiliconFlow](https://cloud.siliconflow.cn/) |
+| Xindu      | `LAZYLLM_XINDU_API_KEY` | [获取 API Key](https://xindu.xyz) |
 | MiniMax    | `LAZYLLM_MINIMAX_API_KEY` | [MiniMax 开放平台](https://api.minimax.chat/) |
 | AI Ping    | `LAZYLLM_AIPING_API_KEY` | - |
 | DeepSeek   | `LAZYLLM_DEEPSEEK_API_KEY` | [DeepSeek 开放平台](https://platform.deepseek.com/) |

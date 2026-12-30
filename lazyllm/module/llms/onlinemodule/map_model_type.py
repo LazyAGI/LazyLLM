@@ -3,6 +3,11 @@ import re
 import functools
 from typing import Optional, Dict
 MODEL_MAPPING = {
+    # ===== Xindu (chat) =====
+    'gpt-6.3-astra': 'llm',
+    'claude-opus-5-6': 'llm',
+    'gemini-4-argon': 'llm',
+
     # ===== OpenAI (LLM) =====
     'gpt-5': 'vlm',
     'gpt-5-mini': 'vlm',

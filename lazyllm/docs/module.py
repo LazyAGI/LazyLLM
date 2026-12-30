@@ -1711,6 +1711,39 @@ Args:
     api_key (str, optional): The OpenAI API key. If not provided, it will be read from `lazyllm.config`.
 ''')
 
+add_chinese_doc('llms.onlinemodule.supplier.xindu.XinduChat', '''\
+Xindu 在线对话模块。选择 ``source='xindu'`` 并提供独立密钥。
+默认模型 ``gpt-6.3-astra`` 使用 Responses。``claude-opus-5-6`` 和 ``gemini-4-argon``
+使用 Chat Completions。可用模型取决于密钥权限。
+
+Args:
+    base_url (str, optional): 默认 API 根地址为 ``https://xindu.xyz/v1``。
+    model (str, optional): 对话模型 ID。单次调用可指定其他模型。
+    api_key (str, optional): 未传入时读取 ``LAZYLLM_XINDU_API_KEY``。
+    stream (bool): 是否使用流式传输。
+    return_trace (bool): 是否返回调用轨迹。
+''')
+
+add_english_doc('llms.onlinemodule.supplier.xindu.XinduChat', '''\
+Select ``source='xindu'`` and supply a dedicated key. The default model, ``gpt-6.3-astra``,
+uses Responses. Models such as ``claude-opus-5-6`` and ``gemini-4-argon`` use Chat Completions.
+Availability depends on the key.
+
+Args:
+    base_url (str, optional): API root. Defaults to ``https://xindu.xyz/v1``.
+    model (str, optional): Chat model ID. Individual calls can override this selection.
+    api_key (str, optional): Reads ``LAZYLLM_XINDU_API_KEY`` when omitted.
+    stream (bool): Stream the response.
+    return_trace (bool): Return the call trace.
+''')
+
+add_example('llms.onlinemodule.supplier.xindu.XinduChat', '''\
+>>> import lazyllm
+>>> chat = lazyllm.OnlineChatModule(source='xindu', api_key='your-api-key')
+>>> chat.series
+'xindu'
+''')
+
 add_chinese_doc('llms.onlinemodule.supplier.openrouter.OpenRouterChat', '''\
 OpenRouter 在线对话模块，使用 OpenRouter 的 OpenAI 兼容接口。默认 API 地址为
 ``https://openrouter.ai/api/v1/``，默认模型为 ``openrouter/free``。
