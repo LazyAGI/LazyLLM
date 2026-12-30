@@ -8,7 +8,7 @@ import random
 import time
 import uuid
 from typing import Tuple, List, Dict, Union, Any, Optional
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import urlsplit
 from operator import itemgetter as itemget
 
 import lazyllm
@@ -81,20 +81,35 @@ class LazyLLMOnlineChatModuleBase(_ControlledModelCall, LazyLLMOnlineBase, LLMBa
     def _chat_url(self):
         return self._get_chat_url(self._base_url)
 
-    def _get_chat_url(self, url):
+    @staticmethod
+    def _openai_endpoint(url, endpoint):
         parts = urlsplit(url)
-        if parts.path.rstrip('/').endswith('chat/completions'):
-            return url
-        return parts._replace(path=parts.path.rstrip('/') + '/chat/completions').geturl()
+        path = parts.path.rstrip('/')
+        if endpoint == 'models' and path.endswith('/models'):
+            return parts._replace(path=path).geturl()
+        for suffix in ('/chat/completions', '/responses'):
+            if path.endswith(suffix):
+                path = path[:-len(suffix)]
+                break
+        return parts._replace(path=f'{path}/{endpoint}').geturl()
+
+    def _get_chat_url(self, url):
+        return self._openai_endpoint(url, 'chat/completions')
+
+    def _request_model_catalog(self):
+        url = self._openai_endpoint(self._base_url, 'models')
+        with requests.get(url, headers=self._header, timeout=10) as response:
+            if response.status_code != 200:
+                raise requests.RequestException(f'Model catalog returned HTTP {response.status_code}.')
+            catalog = response.json()
+        if not isinstance(catalog, dict) or catalog.get('error') is not None:
+            raise requests.RequestException('Provider did not return a successful model catalog.')
+        if not isinstance(catalog.get('data'), list):
+            raise requests.RequestException('Expected a list in the model catalog data field.')
+        return catalog
 
     def _get_models_list(self):
-        url = urljoin(self._base_url, 'models')
-        with requests.get(url, headers=self._header) as r:
-            if r.status_code != 200:
-                raise requests.RequestException('\n'.join([c.decode('utf-8') for c in r.iter_content(None)]))
-
-            res_json = r.json()
-            return res_json
+        return self._request_model_catalog()
 
     def _convert_msg_format(self, msg: Dict[str, Any]):
         return msg
@@ -509,12 +524,12 @@ class LazyLLMOnlineChatModuleBase(_ControlledModelCall, LazyLLMOnlineBase, LLMBa
         return save_dir
 
     def _validate_api_key(self):
+        # Some suppliers override _get_models_list with a static list that cannot verify a credential.
         try:
-            models_url = urljoin(self._base_url, 'models')
-            response = requests.get(models_url, headers=self._header, timeout=10)
-            return response.status_code == 200
-        except Exception:
+            self._request_model_catalog()
+        except (requests.RequestException, ValueError):
             return False
+        return True
 
     def _get_train_tasks(self):
         if not self._model_name or not self._train_file:
