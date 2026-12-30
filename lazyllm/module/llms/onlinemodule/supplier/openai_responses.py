@@ -3,7 +3,6 @@
 import json
 import re
 from copy import deepcopy
-from urllib.parse import urlsplit
 
 from ..base.model_request import model_response, response_frames
 from ..base.protocol_ir import ProtocolCapabilityError, RequestIR, ResponseIR, _PROVIDER_ITEMS
@@ -236,13 +235,7 @@ class OpenAIResponsesChat(OpenAIChat):
     PROVIDER_NAME = 'openai_responses'
 
     def _get_chat_url(self, url):
-        parts = urlsplit(url)
-        path = parts.path.rstrip('/')
-        for suffix in ('/chat/completions', '/responses'):
-            if path.endswith(suffix):
-                path = path[:-len(suffix)]
-                break
-        return parts._replace(path=path + '/responses').geturl()
+        return self._openai_endpoint(url, 'responses')
 
     def _prepare_request_data(self, data):
         return chat_to_responses_request(data)
